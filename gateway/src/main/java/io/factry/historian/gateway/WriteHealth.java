@@ -230,6 +230,11 @@ final class WriteHealth {
                     : String.format(details, describe(status));
             return what + " Store and forward keeps the data until it can be stored.";
         }
+
+        /** Stub for the tests: how the client connects is not used yet. */
+        String details(Status status, boolean tls, boolean factryCertificate) {
+            return details(status);
+        }
     }
 
     private static String sentence(String text) {

@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * Factry serves its built-in certificate, the module uses TLS even with Plain Text on, and that
  * certificate is checked against Factry's CA as historian.factry.local, whatever host the gateway
  * connects to. Only Plain Text on with a token without that claim connects in plain text, for a
- * Factry whose gRPC TLS is turned off.
+ * Factry whose gRPC TLS is turned off. A failed check says which setting to change.
  */
 class TlsConnectionTest {
 
@@ -113,6 +113,19 @@ class TlsConnectionTest {
         Status check = client(factry, false, TestTls.caPem()).checkConnection();
 
         assertEquals(Status.Code.UNAVAILABLE, check.getCode());
+        String details = details(check);
+        assertTrue(details.contains("does not name the host"), details);
+        assertTrue(details.contains("clear it"), details);
+    }
+
+    @Test
+    void certificateFromAnUnknownCaSaysToPasteTheCa() throws Exception {
+        FakeFactryServer factry = server(TestTls.LOOPBACK);
+
+        Status check = client(factry, false, null).checkConnection();
+
+        assertEquals(Status.Code.UNAVAILABLE, check.getCode());
+        assertTrue(details(check).contains("Custom CA Certificate"), details(check));
     }
 
     /** Factry behind a proxy with a certificate of its own: the token still says built-in. */
@@ -146,10 +159,14 @@ class TlsConnectionTest {
         TestTls.withTestCaAsSystemCa(() -> {
             Status check = clientWithRealFactryCa(other, true).checkConnection();
             assertEquals(Status.Code.UNAVAILABLE, check.getCode());
+            assertTrue(details(check).contains("does not name the host"), details(check));
         });
     }
 
-    /** Signed by Factry's CA but not naming historian.factry.local: not the built-in certificate. */
+    /**
+     * Signed by Factry's CA but not naming historian.factry.local: no host can fix that, since the
+     * Factry check accepts only that name. The hint must not send the user to Host Override.
+     */
     @Test
     void factrySignedCertificateForAnotherNameIsNotTheBuiltInOne() throws Exception {
         FakeFactryServer factry = server(TestTls.LOOPBACK);
@@ -157,6 +174,121 @@ class TlsConnectionTest {
         Status check = client(factry, true, null).checkConnection();
 
         assertEquals(Status.Code.UNAVAILABLE, check.getCode());
+        String details = details(check);
+        assertTrue(details.contains("not Factry's built-in certificate"), details);
+        assertFalse(details.contains("Set Host Override"), details);
+    }
+
+    /** "PKIX path validation failed ... validity check failed" is no unknown CA. */
+    @Test
+    void expiredCertificateSaysItExpired() throws Exception {
+        FakeFactryServer factry = server("test-server-expired");
+
+        Status check = client(factry, false, TestTls.caPem()).checkConnection();
+
+        assertEquals(Status.Code.UNAVAILABLE, check.getCode());
+        String details = details(check);
+        assertTrue(details.contains("expired"), details);
+        assertFalse(details.contains("not signed by a CA"), details);
+    }
+
+    @Test
+    void serverWithoutTlsSaysToCheckHostAndPort() throws Exception {
+        FakeFactryServer plain = server(null);
+
+        Status check = client(plain, false, TestTls.caPem()).checkConnection();
+
+        assertEquals(Status.Code.UNAVAILABLE, check.getCode());
+        String details = details(check);
+        assertTrue(details.contains("does not answer with TLS"), details);
+        assertTrue(details.contains("Check Host Override and Port Override"), details);
+        assertTrue(details.contains("turn on Plain Text (No TLS)"), details);
+        assertFalse(details.contains("new collector token"), details);
+    }
+
+    /**
+     * Netty's NotSslRecordException names the channel pipeline and dumps the reply in hex: over a
+     * thousand characters in front of the hint, unreadable in the status tooltip.
+     */
+    @Test
+    void notTlsStatusIsShortWithTheHint() throws Exception {
+        FakeFactryServer plain = server(null);
+        Status check = client(plain, false, TestTls.caPem()).checkConnection();
+
+        String details = details(check);
+
+        assertTrue(details.contains("UNAVAILABLE"), details);
+        assertTrue(details.contains("not an SSL/TLS record"), details);
+        assertTrue(details.contains("The server does not answer with TLS"), details);
+        assertFalse(details.contains("Channel Pipeline") || details.contains("SslHandler"), details);
+        assertTrue(details.length() < 500, details.length() + ": " + details);
+    }
+
+    /** Any other long cause is cut, so no Netty text can blow up the status either. */
+    @Test
+    void longCauseIsCut() {
+        Status status = Status.UNAVAILABLE.withDescription("io exception")
+                .withCause(new RuntimeException("x".repeat(5_000)));
+
+        assertTrue(WriteHealth.describe(status).length() <= 250, WriteHealth.describe(status));
+    }
+
+    /** A plain text profile against a TLS port: the status says Plain Text is on. */
+    @Test
+    void statusOfAPlainTextProfileAgainstTlsSaysToTurnPlainTextOff() throws Exception {
+        FakeFactryServer factry = server(TestTls.LOOPBACK);
+        FactryHistoryProvider provider = provider(factry, true, false, null);
+
+        provider.checkConnection();
+
+        String details = provider.statusOnceStarted().getErrorDetails();
+        assertTrue(details.contains("Plain Text (No TLS) is on") && details.contains("turn it off"), details);
+    }
+
+    /** The same answer to a TLS client is a dropped connection, not a TLS problem. */
+    @Test
+    void droppedConnectionOfATlsClientNamesNoPlainText() throws Exception {
+        FakeFactryServer factry = server(TestTls.LOOPBACK);
+        FactryGrpcClient plainClient = new FactryGrpcClient(LOOPBACK, factry.port(), "collector", "token", false,
+                false, null);
+        open.add(0, plainClient::shutdown);
+
+        Status check = plainClient.checkConnection();
+
+        assertEquals(Status.Code.UNAVAILABLE, check.getCode());
+        assertFalse(details(check).contains("Plain Text"), details(check));
+    }
+
+    /**
+     * An older profile with "Use TLS" off and Skip TLS Verification on, against a Factry with its
+     * gRPC TLS off: Skip means TLS, so the hint must name it, not only Plain Text.
+     */
+    @Test
+    void tlsForcedBySkipTlsVerificationAgainstAPlainServerNamesIt() throws Exception {
+        FakeFactryServer plain = server(null);
+        JsonObject config = new JsonObject();
+        config.add("collectorToken", FakeSecrets.embedded(jwt(plain.port(), false)).toJsonTree());
+        config.addProperty("plainText", true);
+        config.addProperty("skipTlsVerification", true);
+        FactryHistoryProvider provider = start(new FactryHistorianExtensionPoint().decode(config));
+
+        provider.checkConnection();
+
+        String details = provider.statusOnceStarted().getErrorDetails();
+        assertTrue(details.contains("turn off Skip TLS Verification and clear Custom CA Certificate"), details);
+    }
+
+    /** Factry's gRPC TLS turned off after the token was made: the old token's claim still forces TLS. */
+    @Test
+    void tlsForcedByTheClaimAgainstAPlainServerSaysToMakeANewToken() throws Exception {
+        FakeFactryServer plain = server(null);
+        FactryHistoryProvider provider = provider(plain, true, true, null);
+
+        provider.checkConnection();
+
+        String details = provider.statusOnceStarted().getErrorDetails();
+        assertTrue(details.contains("make a new collector token"), details);
+        assertFalse(details.contains("turn on Plain Text"), details);
     }
 
     /** The two-argument check knows no host, so it must never pass a certificate. */
@@ -168,6 +300,11 @@ class TlsConnectionTest {
                         TlsConnectionTest.class.getClassLoader().getResourceAsStream("tls/test-factry-builtin.crt"))};
 
         assertThrows(java.security.cert.CertificateException.class, () -> tm.checkServerTrusted(chain, "ECDHE_ECDSA"));
+    }
+
+    /** The status details of a failed check by a TLS client without the token's claim. */
+    private static String details(Status check) {
+        return WriteHealth.checkFailure(check).details(check, true, false);
     }
 
     private void assertConnects(FactryHistoryProvider provider) {
