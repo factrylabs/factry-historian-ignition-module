@@ -10,7 +10,6 @@ import com.inductiveautomation.historian.common.model.data.StorageResult;
 import com.inductiveautomation.ignition.common.util.LoggerEx;
 import com.inductiveautomation.ignition.gateway.model.GatewayContext;
 
-import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 
 import java.util.HashMap;
@@ -34,7 +33,6 @@ public class FactryStorageEngine extends AbstractStorageEngine {
         this(context, historianName, settings, grpcClient, measurementCache, metrics, new WriteHealth());
     }
 
-    /** Stub: the write health is not fed yet. */
     public FactryStorageEngine(
         GatewayContext context,
         String historianName,
@@ -49,13 +47,10 @@ public class FactryStorageEngine extends AbstractStorageEngine {
         this.settings = settings;
         this.measurementCache = measurementCache;
         this.metrics = metrics;
-        this.pointWriter = new PointWriter(grpcClient, measurementCache, metrics);
+        this.pointWriter = new PointWriter(grpcClient, measurementCache, metrics, writeHealth);
         logger.debug("Factry Storage Engine initialized with gRPC target: " +
                 settings.getGrpcHost() + ":" + settings.getGrpcPort());
     }
-
-    /** A refused batch is retried every few seconds; log the refusal every 5 minutes at most. */
-    private final LogThrottle refusedBatchLog = new LogThrottle(5 * 60 * 1000L);
 
     @Override
     protected StorageResult<AtomicPoint<?>> doStoreAtomic(List<AtomicPoint<?>> points) {
@@ -71,20 +66,7 @@ public class FactryStorageEngine extends AbstractStorageEngine {
             return pointWriter.write(points);
         } catch (StatusRuntimeException e) {
             metrics.recordStoreError();
-            Status.Code code = e.getStatus().getCode();
-            if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED) {
-                logger.warn("Connection error storing points, S&F will retry: " + e.getMessage());
-            } else {
-                long leftOut = refusedBatchLog.pass();
-                String line = "Factry refused " + points.size() + " points (" + code + "), S&F keeps them"
-                        + " and retries: " + e.getMessage();
-                if (leftOut >= 0) {
-                    logger.error(line + (leftOut > 0 ? " (" + leftOut + " more refusals since the last error)" : "")
-                            + "; this error repeats at most every 5 minutes");
-                } else {
-                    logger.debug(line);
-                }
-            }
+            // Logged by WriteHealth, once per answer rather than once per flush.
             // Always attach the error. TagHistoryDataSinkBridge only keeps a batch in S&F when the
             // result carries one; a failure without an error counts as handled and the points are lost.
             return StorageResult.exception(e, points);
