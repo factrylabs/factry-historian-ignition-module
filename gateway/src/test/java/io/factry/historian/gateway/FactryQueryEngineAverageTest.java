@@ -263,4 +263,98 @@ class FactryQueryEngineAverageTest {
         assertTrue(json.toString().endsWith("}"), json::toString);
         assertTrue(!json.toString().contains("NaN"), json::toString);
     }
+
+    @Test
+    void valueFromBeforeTheRangeSeedsTheAverage_andAnOutageIsAGap() {
+        String u = factry.addMeasurement("default/a", "number");
+        factry.add(u, t("07:30"), 100, "Good");
+        factry.add(u, t("08:02"), 40, "Good");
+        for (String bad : List.of("08:05", "08:15", "08:25", "08:35", "08:45")) {
+            factry.add(u, t(bad), 1000, "Bad");
+        }
+        factry.add(u, t("08:55"), 50, "Good");
+        factry.add(u, t("08:57"), 80, "Good");
+
+        Recorder rec = average(engine(), "a", t("08:00"), t("09:00"), TimeWindow.ofMinutes(10));
+
+        // 08:00: 2 min at 100 (held from 07:30) and 3 min at 40 over 5 Good minutes.
+        // 08:50: 2 min at 50 and 3 min at 80. The buckets inside the outage are Bad.
+        assertValues(Map.of(t("08:00"), 64.0, t("08:50"), 68.0), rec.values());
+        assertEquals(List.of(t("08:10"), t("08:20"), t("08:30"), t("08:40")), rec.bad());
+    }
+
+    @Test
+    void goodSubStatusIsGood_uncertainIsNot() {
+        String u = factry.addMeasurement("default/a", "number");
+        factry.add(u, t("07:00"), 4, "Good");
+        factry.add(u, t("08:05"), 7, "UncertainInitialValue");
+        factry.add(u, t("08:08"), 10, "GoodLocalOverride");
+
+        Recorder rec = average(engine(), "a", t("08:00"), t("08:10"), TimeWindow.ofMinutes(10));
+
+        // 5 min at 4, the Uncertain 3 minutes left out, 2 min at 10.
+        assertValues(Map.of(t("08:00"), (5 * 4 + 2 * 10) / 7.0), rec.values());
+    }
+
+    @Test
+    void lastBucketStopsAtTheRangeEnd() {
+        String u = factry.addMeasurement("default/a", "number");
+        factry.add(u, t("07:00"), 100, "Good");
+        factry.add(u, t("08:21"), 50, "Good");
+        factry.add(u, t("08:23"), 0, "Bad");
+
+        Recorder rec = average(engine(), "a", t("08:00"), t("08:25"), TimeWindow.ofMinutes(10));
+
+        // The last bucket is 08:20 to 08:25: Good from 08:20 to 08:23 only.
+        assertValues(Map.of(t("08:00"), 100.0, t("08:10"), 100.0, t("08:20"), (100 + 2 * 50) / 3.0),
+                rec.values());
+    }
+
+    @Test
+    void bucketsAlternatingBetweenGoodAndBad_areReadInOneRequest() {
+        // 1000 one-minute buckets, each holding one sample half way: Good (value k) in even
+        // buckets, Bad in odd ones. Every bucket starts in the other status, so each needs raw
+        // samples; one request per bucket would be 1000 sequential calls.
+        String u = factry.addMeasurement("default/a", "number");
+        long start = t("00:00");
+        for (int k = 0; k < 1000; k++) {
+            factry.add(u, start + k * MIN + 30_000, k, k % 2 == 0 ? "Good" : "Bad");
+        }
+
+        Recorder rec = average(engine(), "a", start, start + 1000 * MIN, TimeWindow.ofMinutes(1));
+
+        assertEquals(1, factry.rawQueries().size());
+        Map<Long, Double> expected = new LinkedHashMap<>();
+        for (int k = 0; k < 1000; k++) {
+            // Even: Good k for its second half. Odd: Good k-1 for its first half.
+            expected.put(start + k * MIN, (double) (k % 2 == 0 ? k : k - 1));
+        }
+        assertValues(expected, rec.values());
+        assertTrue(rec.qualities().values().stream().allMatch(QualityCode::isGood));
+    }
+
+    @Test
+    void aBadBucket_readsAsBadThroughIgnitionsQueryPath_notAsTheHeldValue() throws Exception {
+        // Live on 8.3.6: Ignition fills a bucket without a point with the previous value, marked
+        // Good. A bucket that is Bad the whole time must read as Bad instead.
+        long t0 = t("10:38") + 5_911;
+        String u = factry.addMeasurement("default/out", "number");
+        factry.add(u, t0, 100, "Good");
+        factry.add(u, t0 + 15_000, 0, "Bad");
+        factry.add(u, t0 + 35_000, 60, "Good");
+        FactryQueryEngine engine = engine();
+        engine.now = () -> t0 + 60_000;
+
+        WideHistoryQuery.Dataset ds = WideHistoryQuery.wide(engine, t0, t0 + 60_000, 6,
+                AggregationMode.Average, "out");
+
+        assertNull(ds.error, ds::toString);
+        assertEquals(6, ds.rows.size(), ds::toString);
+        // 05-15 Good 100; 15-25 Bad from 20; 25-35 Bad throughout; 35-45 Bad until 40.
+        assertEquals(100.0, ((Number) ds.rows.get(0)[1]).doubleValue(), 1e-9, ds::toString);
+        assertEquals(100.0, ((Number) ds.rows.get(1)[1]).doubleValue(), 1e-9, ds::toString);
+        assertTrue(ds.qualities.get(2)[1].isBad(), ds::toString);
+        assertEquals(60.0, ((Number) ds.rows.get(3)[1]).doubleValue(), 1e-9, ds::toString);
+        assertTrue(ds.qualities.get(3)[1].isGood(), ds::toString);
+    }
 }
