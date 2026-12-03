@@ -113,7 +113,11 @@ class FactryQueryEngineRawTest {
             b.returnSize(returnSize);
         }
         Recorder rec = new Recorder();
-        engine.query(b.build(), rec);
+        try {
+            engine.query(b.build(), rec);
+        } catch (IllegalStateException e) {
+            // A failed read also throws, so Ignition shows the error; rec.error has what onError got.
+        }
         return rec;
     }
 
@@ -203,8 +207,7 @@ class FactryQueryEngineRawTest {
         // A dense pen and a sparse one. Cut at the cap, the dense pen would stop after a few
         // minutes while the sparse one runs on, and Ignition would repeat the dense pen's last
         // value with Good quality to the end of the range.
-        // This checks what the engine hands the processor. Ignition's reader ignores onError, so
-        // on its own this shows as an empty result, until read failures also throw.
+        // This checks what the engine hands the processor; ReadErrorTest checks what Ignition shows.
         String dense = factry.addMeasurement("default/a", "number");
         String sparse = factry.addMeasurement("default/b", "number");
         for (int s = 0; s < 600; s++) {
@@ -257,7 +260,6 @@ class FactryQueryEngineRawTest {
         Recorder rec = assertTimeoutPreemptively(Duration.ofSeconds(30), () -> query(null, key("a")));
 
         // Only the first page is real. Returning it alone would show the pen ending early.
-        // As above, this checks onError on the processor, not what Ignition shows.
         assertNotNull(rec.error, "a Factry that repeats pages must end the read with onError");
         assertTrue(rec.error.getMessage().contains("offset"), rec.error.getMessage());
         assertTrue(rec.points.isEmpty(), "no partial result");

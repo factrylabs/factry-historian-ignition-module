@@ -166,6 +166,23 @@ class FactryQueryEngineBucketTest {
     }
 
     @Test
+    void aStringTag_hasOnlyLastValueAndCount() throws Exception {
+        // Factry 8.2.3 refuses every other aggregate on a string measurement (checked live).
+        String u = factry.addMeasurement("default/out", "string");
+        factry.add(u, T0 + 5_000, "run", "Good");
+
+        for (AggregationMode mode : List.of(AggregationMode.Average, AggregationMode.SimpleAverage,
+                AggregationMode.Sum, AggregationMode.Minimum, AggregationMode.MinMax, AggregationMode.Range)) {
+            WideHistoryQuery.Dataset ds = read(mode);
+            for (int r = 0; r < ds.rows.size(); r++) {
+                assertTrue(ds.qualities.get(r)[1].is(QualityCode.Bad_Unsupported), () -> mode + "\n" + ds);
+                assertNull(ds.rows.get(r)[1], () -> mode + "\n" + ds);
+            }
+        }
+        assertColumn(read(AggregationMode.LastValue), "run", "run", "run", "run", "run", "run");
+    }
+
+    @Test
     void minMax_givesEveryBucketAMinimumAndAMaximum() {
         String u = factry.addMeasurement("default/out", "number");
         factry.add(u, T0 + 15_000, 7, "Good");

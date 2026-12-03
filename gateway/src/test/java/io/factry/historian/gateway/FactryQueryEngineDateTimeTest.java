@@ -1,6 +1,7 @@
 package io.factry.historian.gateway;
 
 import com.inductiveautomation.ignition.common.FillMode;
+import com.inductiveautomation.ignition.common.model.values.QualityCode;
 import com.inductiveautomation.ignition.common.sqltags.history.AggregationMode;
 import org.junit.jupiter.api.Test;
 
@@ -126,7 +127,7 @@ class FactryQueryEngineDateTimeTest {
             WideHistoryQuery.Dataset ds = aggregated(mode, "stamp");
 
             for (int r = 0; r < ds.rows.size(); r++) {
-                assertTrue(ds.qualities.get(r)[1].isBad(), () -> mode + "\n" + ds);
+                assertTrue(ds.qualities.get(r)[1].is(QualityCode.Bad_Unsupported), () -> mode + "\n" + ds);
                 assertNull(ds.rows.get(r)[1], () -> mode + "\n" + ds);
             }
         }
