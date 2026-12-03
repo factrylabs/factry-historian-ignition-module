@@ -488,14 +488,13 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                     } else {
                         String factryFunction = toFactryAggregateFunction(aggName);
                         DataType dataType = keyToNode.get(key).dataType().orElse(DataType.Float8);
-                        if (TIME_WEIGHTED_AVERAGE.equals(factryFunction)
-                                && (dataType == DataType.String || dataType == DataType.Boolean)) {
-                            // Factry's twa refuses strings and booleans: they keep the mean.
+                        if (TIME_WEIGHTED_AVERAGE.equals(factryFunction) && dataType == DataType.String) {
+                            // Factry's twa only takes numbers, and a String has no average.
                             factryFunction = "mean";
                         }
                         if (TIME_WEIGHTED_AVERAGE.equals(factryFunction) && options.getTimeRange().isPresent()) {
-                            pointCount += queryTimeWeightedAverage(uuid, source, key, period, periodMs, linear,
-                                    options, processor);
+                            pointCount += queryTimeWeightedAverage(uuid, source, key, period, periodMs,
+                                    dataType == DataType.Boolean, linear, options, processor);
                         } else if ("count".equals(factryFunction) || TIME_WEIGHTED_AVERAGE.equals(factryFunction)) {
                             pointCount += querySingleAggregate(uuid, source, key, factryFunction, period, options,
                                     processor);
@@ -674,17 +673,24 @@ public class FactryQueryEngine extends AbstractQueryEngine {
      * before the range tell which buckets that is. Only buckets where the status changes are
      * fetched raw, within {@link #RAW_BUDGET}. Buckets that are not Good throughout get a Bad
      * point without a value, so they show as a gap.
+     *
+     * <p>A Boolean is averaged the same way, as the fraction of Good time it was true: a run bit
+     * on for 1 minute of the hour averages 0.017, where Factry's sample {@code mean} says 0.5.
+     * Factry's twa refuses Booleans, so a per-status {@code mean} stands in: a Good mean of
+     * exactly 0 or 1 means the bucket never changes value, and the bucket needs no raw read when
+     * that value is the one held. Other buckets with samples are read raw; beyond the budget a
+     * bucket falls back to that mean, marked Uncertain.
      */
     private int queryTimeWeightedAverage(
             String uuid, QualifiedPath source, AggregatedQueryKey key, String period, long periodMs,
-            boolean linear, AggregatedQueryOptions options, AggregatedPointProcessor processor) {
+            boolean isBoolean, boolean linear, AggregatedQueryOptions options, AggregatedPointProcessor processor) {
 
         long startMs = options.getTimeRange().get().startTime().toEpochMilli();
         long rangeEndMs = options.getTimeRange().get().endTime().toEpochMilli();
         Set<Long> withSamples = new HashSet<>();
         AtomicReference<List<BucketFill.Sample>> before = new AtomicReference<>();
         Map<Long, GoodTimeAverage.Result> values =
-                timeWeightedAverage(uuid, period, periodMs, startMs, rangeEndMs, withSamples, before);
+                timeWeightedAverage(uuid, period, periodMs, isBoolean, startMs, rangeEndMs, withSamples, before);
 
         List<Long> starts = new ArrayList<>();
         for (long b = startMs; b < rangeEndMs; b += periodMs) {
@@ -724,10 +730,13 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                             // as strict JSON, which throws at a NaN and cuts the response off. A
                             // null reads as 0.0 in a Float column, but its quality stays Bad.
                             .value(r.isBad() ? null : linearValues[i])
-                            // A fallback is Good too: the Power Chart drops points that are not
-                            // Good, and the twa over Good samples bridges Bad time inside the
-                            // bucket, as Ignition's own average does there.
-                            .quality(r.isBad() ? QualityCode.Bad : QualityCode.Good)
+                            // A numeric fallback is Good: the Power Chart drops points that are
+                            // not Good, and the twa over Good samples bridges Bad time inside the
+                            // bucket, as Ignition's own average does there. A Boolean fallback is
+                            // a sample mean, which can be far off for a Boolean stored on change
+                            // (0.5 for a bit on 1 minute of the hour), so it is Uncertain.
+                            .quality(r.isBad() ? QualityCode.Bad
+                                    : r.exact() || !isBoolean ? QualityCode.Good : QualityCode.Uncertain)
                             .timestamp(Instant.ofEpochMilli(b))
                             .build());
             count++;
@@ -737,7 +746,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
 
     /** The average per bucket start; buckets without Good time are Bad or absent. */
     private Map<Long, GoodTimeAverage.Result> timeWeightedAverage(
-            String uuid, String period, long periodMs, long startMs, long rangeEndMs,
+            String uuid, String period, long periodMs, boolean isBoolean, long startMs, long rangeEndMs,
             Set<Long> withSamples, AtomicReference<List<BucketFill.Sample>> before) {
         // Stop at now. Fill "previous" would carry the last value into future buckets and weight
         // it up to the bucket end, while Ignition's own Average has no value after now (its
@@ -749,14 +758,22 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         }
 
         Map<Long, Double> twa = new LinkedHashMap<>();
-        for (Series series : grpcClient.queryTimeseries(withRange(
-                aggregateRequest(uuid, TIME_WEIGHTED_AVERAGE, period), startMs, endMs).build()).getSeriesList()) {
-            for (SeriesPoint pt : series.getDataPointsList()) {
-                twa.put(pt.getTimestamp(), toDouble(pt.getValue()));
+        if (isBoolean) {
+            // No twa: every bucket, without a value. Factry starts its buckets at the query
+            // start (checked live on 8.2.3), so these line up with the other aggregates.
+            for (long b = startMs; b < endMs; b += periodMs) {
+                twa.put(b, null);
             }
-        }
-        if (twa.isEmpty()) {
-            return Map.of();
+        } else {
+            for (Series series : grpcClient.queryTimeseries(withRange(
+                    aggregateRequest(uuid, TIME_WEIGHTED_AVERAGE, period), startMs, endMs).build()).getSeriesList()) {
+                for (SeriesPoint pt : series.getDataPointsList()) {
+                    twa.put(pt.getTimestamp(), toDouble(pt.getValue()));
+                }
+            }
+            if (twa.isEmpty()) {
+                return Map.of();
+            }
         }
 
         Map<Long, GoodTimeAverage.BucketStatus> statuses = new HashMap<>();
@@ -769,6 +786,24 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             }
         }
         withSamples.addAll(statuses.keySet());
+
+        Map<Long, Double> goodMean = new HashMap<>();
+        if (isBoolean) {
+            for (Series series : grpcClient.queryTimeseries(withRange(
+                    perStatusRequest(uuid, "mean", period), startMs, endMs).build()).getSeriesList()) {
+                if (isGoodStatus(seriesStatus(series))) {
+                    for (SeriesPoint pt : series.getDataPointsList()) {
+                        goodMean.put(pt.getTimestamp(), toDouble(pt.getValue()));
+                    }
+                }
+            }
+            goodMean.forEach((ts, mean) -> {
+                GoodTimeAverage.BucketStatus st = statuses.get(ts);
+                if (st != null && st.goodSeries == 1 && (mean == 0 || mean == 1)) {
+                    st.sameGood = mean;
+                }
+            });
+        }
 
         GoodTimeAverage.Sample seed = sampleBefore(uuid, startMs);
         // Read once: the line through the first empty buckets starts here too.
@@ -801,6 +836,9 @@ public class FactryQueryEngine extends AbstractQueryEngine {
 
             @Override
             public Map<Long, Double> fallback() {
+                if (isBoolean) {
+                    return goodMean;
+                }
                 Map<Long, Double> values = new HashMap<>();
                 for (Series series : grpcClient.queryTimeseries(withRange(
                         goodOnlyTwaRequest(uuid, period), startMs, endMs).build()).getSeriesList()) {
@@ -850,11 +888,13 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         return out;
     }
 
-    /** A number as is; anything else is NaN. */
+    /** A number as is, a Boolean as 1 or 0 (so its average is the fraction of time true). */
     private static double toDouble(com.google.protobuf.Value v) {
         switch (v.getKindCase()) {
             case NUMBER_VALUE:
                 return v.getNumberValue();
+            case BOOL_VALUE:
+                return v.getBoolValue() ? 1 : 0;
             default:
                 return Double.NaN;
         }

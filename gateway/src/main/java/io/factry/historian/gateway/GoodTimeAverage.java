@@ -76,6 +76,12 @@ final class GoodTimeAverage {
         int goodSeries;
         /** The last Good value; only meaningful when exactly one Good series is present. */
         double lastGood = Double.NaN;
+        /**
+         * The value every Good sample in the bucket holds, or NaN when not known. Set for
+         * Booleans, where a Good mean of exactly 0 or 1 says so; it spares the raw read of a
+         * bucket that cannot change value.
+         */
+        double sameGood = Double.NaN;
 
         void add(boolean good, double last) {
             if (good) {
@@ -95,6 +101,11 @@ final class GoodTimeAverage {
         boolean isMixed() {
             return (hasGood && hasNotGood) || goodSeries > 1;
         }
+
+        /** Whether this bucket holds only Good samples that all equal {@code value}. */
+        boolean onlyGood(double value) {
+            return !isMixed() && hasGood && sameGood == value;
+        }
     }
 
     private static final BucketStatus EMPTY = new BucketStatus();
@@ -111,7 +122,9 @@ final class GoodTimeAverage {
     private record Span(int first, int last) {}
 
     /**
-     * @param twa        Factry's twa per bucket start, in time order (fill "previous", no filter)
+     * @param twa        Factry's twa per bucket start, in time order (fill "previous", no filter);
+     *                   a null value where Factry has none (Booleans: every bucket), so that
+     *                   bucket needs raw samples unless no sample falls inside it
      * @param statuses   per bucket start, which statuses it holds (buckets without samples absent)
      * @param seed       the last sample before the range, or null when there is none
      * @param periodMs   bucket length
@@ -163,7 +176,14 @@ final class GoodTimeAverage {
             boolean heldNotGood = !unknown && held != null && !held.good();
             boolean consistent = !unknown && !st.isMixed()
                     && !(heldGood && st.hasNotGood) && !(heldNotGood && st.hasGood);
-            Double good = twa.get(start);
+            // Without a twa a Good bucket is known only when nothing changes inside it: no
+            // samples, or only samples equal to the value held (or the first ever).
+            // Boxed on purpose: a primitive branch would unbox the null one and throw.
+            Double good = twa.get(start) != null ? twa.get(start)
+                    : st.isEmpty() && heldGood ? Double.valueOf(held.value())
+                    : heldGood && st.onlyGood(held.value()) ? Double.valueOf(held.value())
+                    : held == null && !unknown && st.onlyGood(st.sameGood) ? Double.valueOf(st.sameGood)
+                    : null;
             if (consistent && !heldGood && !st.hasGood) {
                 // Not Good the whole bucket. Before the first sample ever it is not added here;
                 // the engine makes every missing bucket Bad.
@@ -208,15 +228,17 @@ final class GoodTimeAverage {
                                    Map<Long, BucketStatus> statuses, Sample seed, Budget budget, Source source) {
         List<Integer> wanted = new ArrayList<>();
         Held held = seed == null ? Held.NONE : seed.good() ? Held.GOOD : Held.NOT_GOOD;
+        double heldValue = seed == null ? Double.NaN : seed.value();
         for (int i = 0; i < buckets.size(); i++) {
             BucketStatus st = statuses.getOrDefault(buckets.get(i), EMPTY);
-            if (needsRaw(held, st)) {
+            if (needsRaw(held, heldValue, st, twa.get(buckets.get(i)) != null)) {
                 wanted.add(i);
             }
             if (st.isMixed()) {
                 held = Held.UNKNOWN;
             } else if (st.hasGood) {
                 held = Held.GOOD;
+                heldValue = st.lastGood;
             } else if (st.hasNotGood) {
                 held = Held.NOT_GOOD;
             }
@@ -259,8 +281,8 @@ final class GoodTimeAverage {
         return spans;
     }
 
-    /** Whether the bucket's status may change inside it. */
-    private static boolean needsRaw(Held held, BucketStatus st) {
+    /** Whether the bucket's status may change inside it, or its value may and it has no twa. */
+    private static boolean needsRaw(Held held, double heldValue, BucketStatus st, boolean hasTwa) {
         if (st.isEmpty()) {
             return false;
         }
@@ -270,7 +292,10 @@ final class GoodTimeAverage {
         if (st.hasNotGood) {
             return held == Held.GOOD;
         }
-        return held == Held.NOT_GOOD;
+        if (held == Held.NOT_GOOD) {
+            return true;
+        }
+        return !hasTwa && !(held == Held.GOOD ? st.onlyGood(heldValue) : st.onlyGood(st.sameGood));
     }
 
     private static long[] prefixCounts(List<Long> buckets, Map<Long, Long> counts) {
