@@ -293,7 +293,8 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 
 | Ignition | Factry |
 |----------|--------|
-| Average, SimpleAverage | `mean` |
+| Average | `twa` with fill `previous`, Good samples only (see below) |
+| SimpleAverage | `mean` |
 | Minimum | `min` |
 | Maximum | `max` |
 | Sum | `sum` |
@@ -303,6 +304,8 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 | Variance | `variance` |
 | StdDev | `stddev` |
 | MinMax | queries `min` and `max` separately, emits pairs |
+
+**Average** is time-weighted, as Ignition's own: each value counts until the next sample, also a value from before the range. Factry's `twa` is only right with fill `previous`. It refuses group by, so a tag filter keeps the samples with status exactly `Good`: Bad values stay out, but the last Good value is held through Bad time, and Good sub-statuses are left out. The range stops at now, so no bucket after now gets a held value. Boolean and String tags keep `mean`, as `twa` refuses them. One request per pen.
 
 - Time window → Go duration conversion (e.g., `TimeWindow(2h30m)` → `"2h30m0s"`)
 

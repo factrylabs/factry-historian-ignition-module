@@ -31,6 +31,7 @@ import com.inductiveautomation.ignition.common.config.BasicPropertySet;
 import com.inductiveautomation.ignition.common.config.PropertySet;
 import com.inductiveautomation.ignition.common.model.values.QualityCode;
 import com.inductiveautomation.ignition.common.sqltags.history.AggregationMode;
+import com.inductiveautomation.ignition.common.sqltags.model.types.DataType;
 import com.inductiveautomation.ignition.common.util.LoggerEx;
 import com.inductiveautomation.ignition.gateway.model.GatewayContext;
 
@@ -479,7 +480,18 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                         pointCount += queryMinMax(uuid, source, key, period, options, processor);
                     } else {
                         String factryFunction = toFactryAggregateFunction(aggName);
-                        pointCount += querySingleAggregate(uuid, source, key, factryFunction, period, options, processor);
+                        DataType dataType = keyToNode.get(key).dataType().orElse(DataType.Float8);
+                        if (TIME_WEIGHTED_AVERAGE.equals(factryFunction)
+                                && (dataType == DataType.String || dataType == DataType.Boolean)) {
+                            // Factry's twa refuses strings and booleans: they keep the mean.
+                            factryFunction = "mean";
+                        }
+                        if (TIME_WEIGHTED_AVERAGE.equals(factryFunction) && options.getTimeRange().isPresent()) {
+                            pointCount += queryTimeWeightedAverage(uuid, source, key, period, options, processor);
+                        } else {
+                            pointCount += querySingleAggregate(uuid, source, key, factryFunction, period, options,
+                                    processor);
+                        }
                     }
                 } catch (Exception e) {
                     logger.error("Error querying aggregated data for: " + tagPath, e);
@@ -602,19 +614,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             String factryFunction, String period,
             AggregatedQueryOptions options, AggregatedPointProcessor processor) {
 
-        Aggregation aggregation = Aggregation.newBuilder()
-                .setName(factryFunction)
-                .setPeriod(period)
-                .setFillType("none")
-                .build();
-
-        // Group by status so Factry aggregates each quality separately, then keep only the Good
-        // series. Aggregating across all statuses blends bad samples into the value (e.g. a bad
-        // x1000 reading drags the average up); Good-only is faithful and avoids the corruption.
-        QueryTimeseriesRequest.Builder reqBuilder = QueryTimeseriesRequest.newBuilder()
-                .addMeasurementUUIDs(uuid)
-                .addGroupBy("status")
-                .setAggregation(aggregation);
+        QueryTimeseriesRequest.Builder reqBuilder = aggregateRequest(uuid, factryFunction, period);
 
         options.getTimeRange().ifPresent(tr -> {
             reqBuilder.setStart(Timestamps.fromMillis(tr.startTime().toEpochMilli()));
@@ -644,6 +644,78 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             }
         }
         return count;
+    }
+
+    /**
+     * Ignition's "Average": Factry's twa over the Good samples (see {@link #aggregateRequest}),
+     * up to now.
+     */
+    private int queryTimeWeightedAverage(
+            String uuid, QualifiedPath source, AggregatedQueryKey key, String period,
+            AggregatedQueryOptions options, AggregatedPointProcessor processor) {
+        long startMs = options.getTimeRange().get().startTime().toEpochMilli();
+        long rangeEndMs = options.getTimeRange().get().endTime().toEpochMilli();
+        // Stop at now. Fill "previous" would carry the last value into the buckets after now,
+        // while Ignition's own Average has none there. Factry weights the last bucket up to the
+        // query end, so the current bucket counts up to now.
+        long endMs = Math.min(rangeEndMs, now.getAsLong());
+        if (endMs <= startMs) {
+            return 0;
+        }
+        QueryTimeseriesResponse reply = grpcClient.queryTimeseries(withRange(
+                aggregateRequest(uuid, TIME_WEIGHTED_AVERAGE, period), startMs, endMs).build());
+        int count = 0;
+        for (Series series : reply.getSeriesList()) {
+            for (SeriesPoint pt : series.getDataPointsList()) {
+                processor.onPointAvailable(key,
+                        AggregatedDataPoint.<Object, AggregationType>builder(source, key.aggregationType())
+                                .value(protoValueToJava(pt.getValue()))
+                                .quality(QualityCode.Good)
+                                .timestamp(Instant.ofEpochMilli(pt.getTimestamp()))
+                                .build());
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static QueryTimeseriesRequest.Builder withRange(QueryTimeseriesRequest.Builder b, long startMs, long endMs) {
+        return b.setStart(Timestamps.fromMillis(startMs)).setEnd(Timestamps.fromMillis(endMs));
+    }
+
+    /** The Factry aggregate behind Ignition's (time-weighted) "Average". */
+    static final String TIME_WEIGHTED_AVERAGE = "twa";
+
+    /** The Factry request for one aggregate of one measurement, without the time range. */
+    static QueryTimeseriesRequest.Builder aggregateRequest(String uuid, String factryFunction, String period) {
+        if (TIME_WEIGHTED_AVERAGE.equals(factryFunction)) {
+            // Factry's twa is only right with fill "previous": it then holds each value until the
+            // next sample, also the last value from before the bucket or query start, and fills
+            // empty buckets. With fill "none" it returns wrong values (100 instead of 1.67 for a
+            // tag at 100 for 1 minute of the hour). twa refuses group by, so a tag filter keeps
+            // the samples whose status is exactly Good: Bad values stay out, but the last Good
+            // value is held through Bad time.
+            return QueryTimeseriesRequest.newBuilder()
+                    .addMeasurementUUIDs(uuid)
+                    .setTags(com.google.protobuf.Struct.newBuilder()
+                            .putFields("status", com.google.protobuf.Value.newBuilder().setStringValue("Good").build()))
+                    .setAggregation(Aggregation.newBuilder()
+                            .setName(factryFunction)
+                            .setPeriod(period)
+                            .setFillType("previous")
+                            .build());
+        }
+        // Group by status so Factry aggregates each quality separately, then keep only the Good
+        // series. Aggregating across all statuses blends bad samples into the value (e.g. a bad
+        // x1000 reading drags the average up); Good-only is faithful and avoids the corruption.
+        return QueryTimeseriesRequest.newBuilder()
+                .addMeasurementUUIDs(uuid)
+                .addGroupBy("status")
+                .setAggregation(Aggregation.newBuilder()
+                        .setName(factryFunction)
+                        .setPeriod(period)
+                        .setFillType("none")
+                        .build());
     }
 
     private int queryMinMax(
@@ -718,6 +790,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     static String toFactryAggregateFunction(String name) {
         switch (name) {
             case "Average":
+                return TIME_WEIGHTED_AVERAGE;
             case "SimpleAverage":
                 return "mean";
             case "Minimum":
