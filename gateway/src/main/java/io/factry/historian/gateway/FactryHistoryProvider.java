@@ -11,6 +11,7 @@ import com.inductiveautomation.ignition.common.resourcecollection.ResourceBuilde
 import com.inductiveautomation.ignition.gateway.model.GatewayContext;
 import com.inductiveautomation.ignition.gateway.model.ProfileStatus;
 import com.inductiveautomation.ignition.gateway.storeforward.StorageKey;
+import com.inductiveautomation.ignition.gateway.storeforward.StoreAndForwardManager;
 import com.inductiveautomation.ignition.gateway.storeforward.engine.EngineInformation;
 import com.inductiveautomation.ignition.gateway.storeforward.quarantine.QuarantineInterface;
 import com.inductiveautomation.ignition.gateway.storeforward.quarantine.QuarantinedDataInfo;
@@ -377,16 +378,21 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     }
 
     private void retryQuarantinedData(String engineName) {
+        retryQuarantinedData(context.getStoreAndForwardManager(), grpcClient.isConnected(), null, engineName);
+    }
+
+    /** Stub: the write health is not used yet. */
+    static void retryQuarantinedData(StoreAndForwardManager storeAndForwardManager, boolean connected,
+                                     WriteHealth writeHealth, String engineName) {
         try {
             // checkConnection() re-enables forwarding once Factry is back; until then a retry
             // would only fail again.
-            if (!grpcClient.isConnected()) {
+            if (!connected) {
                 logger.debug("Factry server unreachable, not retrying quarantined data yet");
                 return;
             }
 
-            Optional<QuarantineInterface<?>> qi =
-                    context.getStoreAndForwardManager().getQuarantineInterface(engineName);
+            Optional<QuarantineInterface<?>> qi = storeAndForwardManager.getQuarantineInterface(engineName);
             if (qi.isPresent()) {
                 int count = qi.get().getQuarantinedCount();
                 if (count > 0) {

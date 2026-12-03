@@ -31,6 +31,19 @@ public class FactryStorageEngine extends AbstractStorageEngine {
         MeasurementCache measurementCache,
         HistorianMetrics metrics
     ) {
+        this(context, historianName, settings, grpcClient, measurementCache, metrics, new WriteHealth());
+    }
+
+    /** Stub: the write health is not fed yet. */
+    public FactryStorageEngine(
+        GatewayContext context,
+        String historianName,
+        FactryHistorianSettings settings,
+        FactryGrpcClient grpcClient,
+        MeasurementCache measurementCache,
+        HistorianMetrics metrics,
+        WriteHealth writeHealth
+    ) {
         super(context, historianName, LoggerEx.newBuilder().build(FactryStorageEngine.class),
                 QualifiedPathAdapter.DEFAULT, ImmediateStorageStrategy.create(historianName));
         this.settings = settings;
