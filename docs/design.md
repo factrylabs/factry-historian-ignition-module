@@ -239,7 +239,7 @@ Implements `HistoricalNode` — the Ignition SDK's representation of a browsable
 - `"boolean"` → `DataType.Boolean`
 - `"number"` → `DataType.Float8`
 - `"string"` → `DataType.String`
-- a `number` measurement whose `ignitionDataType` is `DateTime` (from the tag's metadata, else the measurement setting) → `DataType.DateTime`. Factry keeps the dates as epoch milliseconds; Ignition turns them into `java.util.Date` by the column type, raw and aggregated. LastValue, Minimum, Maximum, MinMax, Average and SimpleAverage of such a tag are Dates and Count is a number; Sum, Range, Variance and StdDev fail the key with `Bad_Unsupported`. Measurements created before the setting existed read back as numbers until it is added in Factry (`PUT /api/measurements/{uuid}` with the measurement's other fields unchanged; the bulk `PATCH` refuses it).
+- a `number` measurement whose `ignitionDataType` is `DateTime` (from the tag's metadata, else the measurement setting) → `DataType.DateTime`. Factry keeps the dates as epoch milliseconds; Ignition turns them into `java.util.Date` by the column type, raw and aggregated. LastValue, Minimum, Maximum, MinMax, Average and SimpleAverage of such a tag are Dates and Count is a number; Sum, Range, Variance and StdDev read null with `Bad_Unsupported` on every row. Measurements created before the setting existed read back as numbers until it is added in Factry (`PUT /api/measurements/{uuid}` with the measurement's other fields unchanged; the bulk `PATCH` refuses it).
 - A Count of a tag that is not a number (String, DateTime) gets a number column (`CountAsNumber`): Ignition types a Count column after the tag, so it would otherwise return the text `"600"` or a Date in 1970.
 
 It also carries the tag's Ignition data type and Deadband Style, when known, to pick how empty buckets are filled (`derivedFill`, see **Fill per Deadband Style** under `FactryQueryEngine.java`).
@@ -294,8 +294,11 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 3. Builds `QueryTimeseriesRequest` with measurement UUIDs and time range, grouped by status, and reads it in pages of `limit`/`offset` (Factry applies both per series), halving the page when an answer is too large. With `returnSize`, pages stop at the first `returnSize` points. The read fails when the range holds more than `query.raw.max.points` points, or when a page starts before the previous one ended (a Factry that ignores `offset`): part of a range would show as a flat line, since Ignition repeats a pen's last value as Good
 4. Iterates response `Series` → `SeriesPoint`, converts protobuf values to Java, creates `AtomicPoint` objects, and feeds them to the `RawPointProcessor` in one time order across all pens. Ignition builds wide-format rows from that single stream; pen by pen gives rows out of order with values carried between pens. With `returnSize`, only the first `returnSize` points across all pens are handed over, as Ignition's own historians do
 
+5. A read that fails as a whole (Factry unreachable, a refused request, the point cap) calls `processor.onError` and then throws, in `doQueryAggregated` too. Ignition's reader ignores `onError` and would show an empty, Good result; the exception ends the dataset with an error, which the Power Chart and Vision and Designer clients show. Gateway-scope `system.tag.queryTagHistory` and Perspective bindings drop it inside Ignition 8.3.6 and still return an empty dataset
+
 **`doQueryAggregated(options, processor)`**:
 - Same pattern but adds aggregation function and interval to the request
+- A pen Factry refuses on its own reads null with `Bad_Failure` on every row, and the other pens keep their data. Ignition shows `onKeyFailure` after its processor is initialized as `Bad_NotFound`, so `HeldInit` initializes it only after every pen is read, with each failed pen's quality in the context, as `mapKeysToNodes` does for an unknown tag. It holds the points until then. A String tag has only LastValue and Count (Factry 8.2.3 refuses the others); the rest read `Bad_Unsupported` the same way
 - Supports 11 aggregation types mapped to Factry function names:
 
 | Ignition | Factry |

@@ -457,7 +457,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                     }
                 }
                 if (stuck != null) {
-                    throw new IllegalStateException("Raw query failed: Factry answered offset " + offset
+                    throw new IllegalStateException("Factry answered offset " + offset
                             + " for measurement " + stuck + " with points from before the previous page, so it"
                             + " cannot be read in pages. Use a shorter time range or an aggregated query");
                 }
@@ -507,7 +507,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                 // cut-short pen looks like a flat line. Fail like Ignition's own HistoryWriter does
                 // at its row limit.
                 if (collected > maxRawPoints) {
-                    throw new IllegalStateException("Raw query failed: the range holds more than "
+                    throw new IllegalStateException("the range holds more than "
                             + maxRawPoints + " points (query.raw.max.points). Use a shorter time range"
                             + " or an aggregated query");
                 }
@@ -551,8 +551,28 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         } catch (Exception e) {
             logger.error("Error querying raw data", e);
             processor.onError(e);
-            return Optional.empty();
+            throw readFailed(e);
         }
+    }
+
+    /**
+     * The exception a failed read leaves the query engine with. Ignition's history reader
+     * (HistorianPointQueryExecutor) stores what onError gets and never reads it back, so on its own
+     * a failed read shows as an empty, Good result. An exception out of the query engine reaches
+     * HistoryWriter, which ends the dataset with that error: the Power Chart answers with an error
+     * and the RPC to Vision and Designer clients carries it.
+     */
+    static IllegalStateException readFailed(Exception e) {
+        String detail = e.getMessage();
+        if (!(e instanceof StatusRuntimeException) && e.getCause() instanceof StatusRuntimeException s) {
+            detail = detail + ": " + s.getMessage();
+        }
+        return new IllegalStateException("Factry Historian read failed: " + detail, e);
+    }
+
+    /** The quality a pen's column gets when Factry refuses that pen, with Factry's reason. */
+    private static QualityCode penFailed(Exception e) {
+        return QualityCode.Bad_Failure.derive("Factry Historian read failed: " + e.getMessage());
     }
 
     @Override
@@ -561,9 +581,12 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     }
 
     @Override
-    protected Optional<Integer> doQueryAggregated(AggregatedQueryOptions options, AggregatedPointProcessor processor) {
+    protected Optional<Integer> doQueryAggregated(AggregatedQueryOptions options, AggregatedPointProcessor ignition) {
         logger.debug("Aggregated query request: " + options);
         long startMs = System.currentTimeMillis();
+        // Ignition's processor is initialized once every pen has been read, with the pens that
+        // failed marked in its context (see HeldInit); the points are held until then.
+        HeldInit.Aggregated processor = new HeldInit.Aggregated(ignition);
 
         try {
             // Map each query key to its historian node AND initialize the processor with a
@@ -608,6 +631,12 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                 try {
                     String aggName = key.aggregationType().name();
                     DataType type = keyToNode.get(key).dataType().orElse(DataType.Float8);
+                    if (type == DataType.String && !STRING_AGGREGATES.contains(aggName)) {
+                        // Factry refuses every other aggregate of a string measurement.
+                        logger.debug("Aggregate " + aggName + " is not supported for String tag: " + tagPath);
+                        processor.onKeyFailure(key, QualityCode.Bad_Unsupported);
+                        continue;
+                    }
                     if (type == DataType.DateTime && !DATE_AGGREGATES.contains(aggName)) {
                         // A sum or spread of dates is not a date; Count is the only number that fits.
                         logger.debug("Aggregate " + aggName + " is not supported for DateTime tag: " + tagPath);
@@ -640,8 +669,10 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                         }
                     }
                 } catch (Exception e) {
+                    // Mark only this pen, so the other pens still draw. This holds when it is the
+                    // only pen too: with FillMode.DERIVED each pen is its own query.
                     logger.error("Error querying aggregated data for: " + tagPath, e);
-                    processor.onKeyFailure(key, QualityCode.Bad);
+                    processor.onKeyFailure(key, penFailed(e));
                 }
             }
 
@@ -653,7 +684,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         } catch (Exception e) {
             logger.error("Error in aggregated query", e);
             processor.onError(e);
-            return Optional.empty();
+            throw readFailed(e);
         }
     }
 
@@ -1592,6 +1623,12 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     private static boolean isGoodStatus(String status) {
         return statusToQuality(status) == QualityCode.Good;
     }
+
+    /**
+     * Aggregates of a String tag: Factry 8.2.3 refuses every other aggregate of a string
+     * measurement (checked live), so those read Bad_Unsupported, like a Sum of dates.
+     */
+    private static final Set<String> STRING_AGGREGATES = Set.of("LastValue", "Count");
 
     /**
      * The aggregates of a DateTime tag. Factry keeps dates as epoch milliseconds, so their
