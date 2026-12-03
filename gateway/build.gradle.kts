@@ -49,10 +49,15 @@ dependencies {
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testImplementation("com.inductiveautomation.ignitionsdk:ignition-common:${rootProject.extra["sdk_version"]}")
+    // Gateway API, to build or stub gateway objects in tests
+    testImplementation("com.inductiveautomation.ignition:gateway-api:${rootProject.extra["sdk_version"]}")
     testImplementation("com.inductiveautomation.historian:historian-gateway-api:1.3.3") {
         isTransitive = false
     }
     testImplementation("com.inductiveautomation.historian:historian-common:1.3.3") {
+        isTransitive = false
+    }
+    testImplementation("com.inductiveautomation.historian:historian-gateway:1.3.3") {
         isTransitive = false
     }
     testImplementation("com.google.protobuf:protobuf-java:$protobufVersion")
