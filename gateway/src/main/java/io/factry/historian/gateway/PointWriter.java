@@ -40,6 +40,8 @@ class PointWriter {
     private final MeasurementCache measurementCache;
     private final HistorianMetrics metrics;
     private final RefusalLog refusalLog = new RefusalLog();
+    /** For tests. Stub: writes are not split yet. */
+    long maxMessageBytes = Long.MAX_VALUE;
 
     PointWriter(FactryGrpcClient grpcClient, MeasurementCache measurementCache, HistorianMetrics metrics) {
         this.grpcClient = grpcClient;
