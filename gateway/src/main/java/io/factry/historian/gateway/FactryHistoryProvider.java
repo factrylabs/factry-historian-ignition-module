@@ -64,6 +64,15 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     /** Where the client points while it has no token: ".invalid" never resolves, nothing is sent. */
     private static final String NO_TOKEN_HOST = "collector-token-unread.invalid";
 
+    /** Stub for the tests: what the gRPC client was last set up with. */
+    record Connection(String host, int port, String collectorUUID, String token, boolean tls,
+                      boolean skipTlsVerification, String customCaCert, boolean factryCertificate) {
+    }
+
+    Connection connection() {
+        return null;
+    }
+
     /** The profile status, from the connection check (on the scheduler) and the writes. */
     private final WriteHealth writeHealth;
     private static final long STATUS_CHECK_MS = ModuleProperties.getStatusCacheMs();
