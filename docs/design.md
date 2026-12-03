@@ -298,7 +298,7 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 | Minimum | `min` |
 | Maximum | `max` |
 | Sum | `sum` |
-| Count | `count` |
+| Count | `count`: every bucket gets the number of its Good samples, summed over Good statuses, and 0 (Good) when it has none, as Ignition's own Count does (Ignition would otherwise copy a neighbour's count into it); buckets from now on are Bad. One request per pen |
 | LastValue | `last` |
 | Range | `spread` |
 | Variance | `variance` |
