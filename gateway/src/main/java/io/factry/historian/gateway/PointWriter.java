@@ -268,9 +268,23 @@ class PointWriter {
             written(tagPath);
             Point.Builder pb = Point.newBuilder()
                     .setMeasurementUUID(measurementUUID)
-                    .setTimestamp(Timestamps.fromMillis(point.timestamp().toEpochMilli()))
-                    .setStatus(qualityToStatus(point.quality().getCode()))
-                    .setValue(toProtoValue(value));
+                    .setTimestamp(Timestamps.fromMillis(point.timestamp().toEpochMilli()));
+
+            if (isNonFinite(value)) {
+                // Factry stores NaN and Infinity as 0, and keeps the status we send unless it is
+                // Good. Send no value and Bad, so the point reads back as Bad instead of a real 0.
+                pb.setStatus("Bad");
+                warnOnce("non-finite", tagPath, "Tag '" + tagPath + "' has value " + value
+                        + "; Factry cannot store it, storing a Bad point instead");
+            } else {
+                Value protoValue = toProtoValue(value);
+                if (losesPrecision(value, protoValue)) {
+                    warnOnce("precision", tagPath, "Tag '" + tagPath + "' has value " + value
+                            + ", which Factry stores as the nearest double " + protoValue.getNumberValue()
+                            + "; integers above 2^53 lose their low digits");
+                }
+                pb.setStatus(qualityToStatus(point.quality().getCode())).setValue(protoValue);
+            }
 
             pointsBuilder.addPoints(pb.build());
             usedUUIDs.add(measurementUUID);
@@ -336,17 +350,26 @@ class PointWriter {
             written(basePath);
 
             for (ArrayPointMerger.ArraySnapshot snap : snapshots) {
-                // Build a ListValue from the full merged array, in index order.
-                com.google.protobuf.ListValue.Builder listBuilder = com.google.protobuf.ListValue.newBuilder();
-                for (Object val : snap.values) {
-                    listBuilder.addValues(toProtoValue(val));
-                }
-
                 Point.Builder pb = Point.newBuilder()
                         .setMeasurementUUID(measurementUUID)
-                        .setTimestamp(Timestamps.fromMillis(snap.timestampMillis))
-                        .setStatus(qualityToStatus(snap.qualityCode))
-                        .setValue(Value.newBuilder().setListValue(listBuilder));
+                        .setTimestamp(Timestamps.fromMillis(snap.timestampMillis));
+
+                // Build a ListValue from the full merged array, in index order.
+                com.google.protobuf.ListValue.Builder listBuilder = com.google.protobuf.ListValue.newBuilder();
+                Object nonFinite = snap.values.stream().filter(PointWriter::isNonFinite).findFirst().orElse(null);
+                if (nonFinite != null) {
+                    // Same as a scalar NaN: Factry cannot store it (one NaN element turns the whole
+                    // row into an empty array), so send the row as Bad without a value.
+                    pb.setStatus("Bad");
+                    warnOnce("non-finite", basePath, "Array tag '" + basePath + "' has element value " + nonFinite
+                            + "; Factry cannot store it, storing a Bad point instead");
+                } else {
+                    for (Object val : snap.values) {
+                        listBuilder.addValues(toProtoValue(val));
+                    }
+                    pb.setStatus(qualityToStatus(snap.qualityCode))
+                            .setValue(Value.newBuilder().setListValue(listBuilder));
+                }
 
                 pointsBuilder.addPoints(pb.build());
                 logger.debug("Built array point for '" + basePath + "' at " + snap.timestampMillis
@@ -425,6 +448,31 @@ class PointWriter {
         if (refusalLog.written(tagPath) == MeasurementCache.WriteRefusal.PAUSED) {
             logger.info("The Factry measurement of '{}' is Active again; its new values are stored", tagPath);
         }
+    }
+
+    /** Tag paths (prefixed with the kind of problem) already warned about, to warn once per tag. */
+    private final Set<String> warnedTags = ConcurrentHashMap.newKeySet();
+
+    private void warnOnce(String kind, String tagPath, String message) {
+        if (warnedTags.add(kind + ":" + tagPath)) {
+            logger.warn(message);
+        }
+    }
+
+    private static boolean isNonFinite(Object value) {
+        return (value instanceof Double || value instanceof Float)
+                && !Double.isFinite(((Number) value).doubleValue());
+    }
+
+    /**
+     * True when a Long does not survive the conversion to double. Factry keeps numbers as float64
+     * and parses numeric strings into the same float64, so there is no lossless way to send it to
+     * a number measurement. Compared as BigDecimal because casting back saturates at Long.MAX_VALUE.
+     */
+    private static boolean losesPrecision(Object value, Value sent) {
+        return value instanceof Long
+                && new java.math.BigDecimal(sent.getNumberValue())
+                        .compareTo(java.math.BigDecimal.valueOf((Long) value)) != 0;
     }
 
     /**
