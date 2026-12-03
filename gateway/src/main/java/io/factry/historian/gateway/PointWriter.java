@@ -34,6 +34,9 @@ import java.util.concurrent.ConcurrentHashMap;
 class PointWriter {
     private static final Logger logger = LoggerFactory.getLogger(PointWriter.class);
 
+    /** A flush that keeps failing is retried every few seconds; warn about it every 5 minutes at most. */
+    private final LogThrottle creationFailureLog = new LogThrottle(5 * 60 * 1000L);
+
     private final FactryGrpcClient grpcClient;
     private final MeasurementCache measurementCache;
     private final HistorianMetrics metrics;
@@ -73,7 +76,7 @@ class PointWriter {
                 // Measurement creation failed for supported-type points (Factry likely
                 // unreachable). Return an exception so S&F keeps them in pending and retries
                 // instead of silently dropping them.
-                logger.warn("Could not create measurement(s) for new tag(s) — S&F will retry");
+                logCreationFailure();
                 return StorageResult.exception(
                         new RuntimeException("Measurement creation failed, retry later"), points);
             }
@@ -96,6 +99,15 @@ class PointWriter {
             metrics.recordStore(built.pointsBuilder.getPointsCount(), elapsedMs);
             logger.debug("createPoints succeeded for " + built.pointsBuilder.getPointsCount() + " points");
 
+            if (built.hasFailedCreations) {
+                // Some points were sent, but others have no measurement yet (Factry did not
+                // answer in time, or the creation failed). Return exception so S&F retries the
+                // whole batch — the sent points will be re-sent (idempotent) — instead of
+                // acknowledging the deferred points and losing them.
+                logCreationFailure();
+                return StorageResult.exception(
+                        new RuntimeException("Measurement creation failed, retry later"), points);
+            }
             if (built.hasSkippedArrays) {
                 // Non-array points sent successfully, but array points were skipped.
                 // Return exception so S&F retries the whole batch — the non-array points
@@ -368,6 +380,17 @@ class PointWriter {
                 return "Uncertain";
             default:
                 return "Bad";
+        }
+    }
+
+    private void logCreationFailure() {
+        long leftOut = creationFailureLog.pass();
+        if (leftOut >= 0) {
+            logger.warn("Could not create measurement(s) for new tag(s), S&F will retry the flush"
+                    + (leftOut > 0 ? " (" + leftOut + " more times since the last warning)" : "")
+                    + "; this warning repeats at most every 5 minutes");
+        } else {
+            logger.debug("Could not create measurement(s) for new tag(s), S&F will retry the flush");
         }
     }
 }
