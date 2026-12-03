@@ -41,18 +41,34 @@ class PointWriter {
     private final HistorianMetrics metrics;
     private final RefusalLog refusalLog = new RefusalLog();
 
+    private final WriteHealth writeHealth;
+
     PointWriter(FactryGrpcClient grpcClient, MeasurementCache measurementCache, HistorianMetrics metrics) {
+        this(grpcClient, measurementCache, metrics, new WriteHealth());
+    }
+
+    PointWriter(FactryGrpcClient grpcClient, MeasurementCache measurementCache, HistorianMetrics metrics,
+                WriteHealth writeHealth) {
         this.grpcClient = grpcClient;
         this.measurementCache = measurementCache;
         this.metrics = metrics;
+        this.writeHealth = writeHealth;
     }
 
     /**
      * Write a flush of points. Connection errors (UNAVAILABLE, DEADLINE_EXCEEDED) and server
-     * rejections that remain after the retry are thrown, for the engine to report.
+     * rejections that remain after the retry are recorded in {@link WriteHealth}, which logs
+     * them, and thrown for the engine to report to store and forward.
      */
     StorageResult<AtomicPoint<?>> write(List<AtomicPoint<?>> points) {
-        return sendPoints(points, true);
+        try {
+            return sendPoints(points, true);
+        } catch (StatusRuntimeException e) {
+            // Timeouts too: an InfluxDB that hangs lets every write time out while the
+            // connection check passes.
+            writeHealth.writeFailed(e.getStatus(), points.size());
+            throw e;
+        }
     }
 
     /**
@@ -125,6 +141,7 @@ class PointWriter {
             grpcClient.createPoints(built.pointsBuilder.build());
             long elapsedMs = System.currentTimeMillis() - beforeMs;
             metrics.recordStore(built.pointsBuilder.getPointsCount(), elapsedMs);
+            writeHealth.writeAccepted();
             logger.debug("createPoints succeeded for " + built.pointsBuilder.getPointsCount() + " points");
 
             if (built.hasSkippedArrays) {
@@ -145,8 +162,11 @@ class PointWriter {
                 throw e;
             }
 
-            // Server rejection — likely deleted measurements. Evict and retry once.
-            if (retryOnRejection && !built.usedUUIDs.isEmpty()) {
+            // Only an answer about the measurements themselves justifies dropping them from
+            // the cache: evicting on INTERNAL (e.g. InfluxDB down) would send a lookup per
+            // measurement to a Factry that is already struggling, on every retry.
+            boolean aboutMeasurements = code == Status.Code.NOT_FOUND || code == Status.Code.INVALID_ARGUMENT;
+            if (retryOnRejection && aboutMeasurements && !built.usedUUIDs.isEmpty()) {
                 logger.warn("Server rejected points (" + code + "), evicting "
                         + built.usedUUIDs.size() + " measurement UUIDs and retrying: " + e.getMessage());
                 for (String uuid : built.usedUUIDs) {
