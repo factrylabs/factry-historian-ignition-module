@@ -36,6 +36,18 @@ public final class ModuleProperties {
         return getLong("grpc.write.deadline.seconds", 3);
     }
 
+    public static long getReadDeadlineSeconds() {
+        return getLong("grpc.read.deadline.seconds", 30);
+    }
+
+    public static long getCallDeadlineSeconds() {
+        return getLong("grpc.call.deadline.seconds", 10);
+    }
+
+    public static long getShutdownGraceSeconds() {
+        return getLong("grpc.shutdown.grace.seconds", 3);
+    }
+
     public static long getStatusCacheMs() {
         return getLong("status.cache.ms", 30_000);
     }
@@ -44,8 +56,17 @@ public final class ModuleProperties {
         return getLong("measurement.cache.refresh.seconds", 30);
     }
 
+    /** How long a read remembers that Factry has no measurement with a name. */
+    public static long getMeasurementLookupMissSeconds() {
+        return getLong("measurement.lookup.miss.seconds", 60);
+    }
+
     public static int getMeasurementCachePageSize() {
         return (int) getLong("measurement.cache.page.size", 5000);
+    }
+
+    public static long getRawQueryMaxPoints() {
+        return getLong("query.raw.max.points", 500_000);
     }
 
     private static long getLong(String key, long defaultValue) {
