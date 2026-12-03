@@ -109,6 +109,11 @@ public class FactryGrpcClient {
         }
     }
 
+    /** Stub: the same call as {@link #getMeasurementsByFilter}. */
+    public Measurements getMeasurementsByFilterWithDeadline(GetMeasurementsByFilterRequest request) {
+        return getMeasurementsByFilter(request);
+    }
+
     /**
      * Fetch all measurements across all collectors using the filter endpoint.
      * Unlike {@link #getMeasurements}, this is not scoped to the current collector.

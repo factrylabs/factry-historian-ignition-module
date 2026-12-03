@@ -63,6 +63,8 @@ public class HistorianMetrics {
     public long getStorePointCount() { return storePointCount.get(); }
     public long getStoreTotalMs() { return storeTotalMs.get(); }
     public long getStoreErrorCount() { return storeErrorCount.get(); }
+    /** Stub: nothing is discarded yet. */
+    public long getDiscardedPointCount() { return 0; }
     public long getRawQueryCount() { return rawQueryCount.get(); }
     public long getRawQueryRowCount() { return rawQueryRowCount.get(); }
     public long getRawQueryTotalMs() { return rawQueryTotalMs.get(); }

@@ -64,6 +64,13 @@ public class MeasurementCache {
 
     private final int pageSize = ModuleProperties.getMeasurementCachePageSize();
 
+    public MeasurementCache() {
+    }
+
+    /** For tests. Stub: the polling backoff is not used yet. */
+    MeasurementCache(long[] pollBackoffMs) {
+    }
+
     public void refresh(FactryGrpcClient grpcClient) {
         try {
             // Fetch all measurements using pagination
@@ -410,6 +417,16 @@ public class MeasurementCache {
         } catch (Exception e) {
             logger.debug("Targeted lookup for '{}' failed: {}", tagPath, e.getMessage());
         }
+        return null;
+    }
+
+    /** Why the module does not write a tag's values. Stub: nothing is refused yet. */
+    public enum WriteRefusal {
+        NOT_ACTIVE
+    }
+
+    /** Stub: nothing is refused yet. */
+    public WriteRefusal writeRefusal(String tagPath) {
         return null;
     }
 
