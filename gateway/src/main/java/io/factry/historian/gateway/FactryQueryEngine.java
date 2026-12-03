@@ -86,6 +86,9 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     /** The current time; tests replace it. */
     LongSupplier now = System::currentTimeMillis;
 
+    /** Most raw points one query reads over all pens. */
+    long maxRawPoints = Long.MAX_VALUE;
+
     public FactryQueryEngine(
         GatewayContext context,
         String historianName,

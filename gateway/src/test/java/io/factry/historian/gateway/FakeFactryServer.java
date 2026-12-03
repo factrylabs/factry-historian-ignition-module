@@ -10,6 +10,7 @@ import io.factry.historian.proto.HistorianGrpc;
 import io.factry.historian.proto.Measurement;
 import io.factry.historian.proto.Measurements;
 import io.grpc.Server;
+import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.StreamObserver;
 import com.google.protobuf.Value;
@@ -103,6 +104,12 @@ final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements 
     record Pt(long ts, Value value, String status) {}
 
     private final Map<String, List<Pt>> points = new ConcurrentHashMap<>();
+    /** Every QueryTimeseries call, in order. */
+    final List<QueryTimeseriesRequest> queries = new CopyOnWriteArrayList<>();
+    /** Answers larger than this fail like Factry's own send limit. */
+    volatile int maxAnswerBytes = Integer.MAX_VALUE;
+    /** Answers every page from the start, like a Factry that does not support offset. */
+    volatile boolean ignoreOffset = false;
 
     /** Adds an Active measurement of this collector without settings and returns its UUID. */
     String addMeasurement(String name, String datatype) {
@@ -119,11 +126,13 @@ final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements 
 
     /**
      * Raw QueryTimeseries grouped by status, as Factry v8.2.3 answers it: the end is exclusive,
-     * series come back in no fixed order, and empty series are left out.
+     * limit and offset apply to each series (measurement and status) on its own, series come back
+     * in no fixed order, and empty series are left out.
      */
     @Override
     public void queryTimeseries(QueryTimeseriesRequest request,
                                 StreamObserver<QueryTimeseriesResponse> observer) {
+        queries.add(request);
         long start = request.hasStart()
                 ? com.google.protobuf.util.Timestamps.toMillis(request.getStart()) : Long.MIN_VALUE;
         long end = request.hasEnd()
@@ -139,12 +148,18 @@ final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements 
             for (Map.Entry<String, List<Pt>> e : byStatus.entrySet()) {
                 List<Pt> pts = e.getValue();
                 pts.sort(Comparator.comparingLong(Pt::ts));
+                int from = (int) Math.min(pts.size(),
+                        request.hasOffset() && !ignoreOffset ? request.getOffset() : 0);
+                int to = request.hasLimit() ? (int) Math.min(pts.size(), from + request.getLimit()) : pts.size();
+                if (from >= to) {
+                    continue;
+                }
                 Series.Builder sb = Series.newBuilder()
                         .setMeasurementUUID(uuid)
                         .setMeasurement(measurements.get(uuid).getName())
                         .setTags(Struct.newBuilder().putFields("status",
                                 Value.newBuilder().setStringValue(e.getKey()).build()));
-                for (Pt p : pts) {
+                for (Pt p : pts.subList(from, to)) {
                     sb.addDataPoints(SeriesPoint.newBuilder().setTimestamp(p.ts()).setValue(p.value()));
                 }
                 series.add(sb.build());
@@ -152,7 +167,13 @@ final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements 
         }
         // Factry does not keep series in request order; don't let the module rely on it.
         Collections.reverse(series);
-        observer.onNext(QueryTimeseriesResponse.newBuilder().addAllSeries(series).build());
+        QueryTimeseriesResponse answer = QueryTimeseriesResponse.newBuilder().addAllSeries(series).build();
+        if (answer.getSerializedSize() > maxAnswerBytes) {
+            observer.onError(Status.RESOURCE_EXHAUSTED
+                    .withDescription("grpc: trying to send message larger than max").asRuntimeException());
+            return;
+        }
+        observer.onNext(answer);
         observer.onCompleted();
     }
 
