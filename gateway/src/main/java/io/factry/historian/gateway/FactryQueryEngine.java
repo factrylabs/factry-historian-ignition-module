@@ -456,6 +456,8 @@ public class FactryQueryEngine extends AbstractQueryEngine {
 
             TimeWindow timeWindow = options.getTimeWindow();
             String period = timeWindowToPeriod(timeWindow);
+            // The bucket length from the period itself, so the module's buckets are Factry's.
+            long periodMs = periodMillis(period);
 
             var queryKeys = options.getQueryKeys();
             int pointCount = 0;
@@ -476,8 +478,9 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                     String aggName = key.aggregationType().name();
 
                     if ("MinMax".equals(aggName)) {
-                        // MinMax: query min and max separately, emit pairs
-                        pointCount += queryMinMax(uuid, source, key, period, options, processor);
+                        // MinMax asks Factry for min and max, and gives each bucket both.
+                        pointCount += queryEveryBucket(uuid, source, key, List.of("min", "max"), period, periodMs,
+                                options, processor);
                     } else {
                         String factryFunction = toFactryAggregateFunction(aggName);
                         DataType dataType = keyToNode.get(key).dataType().orElse(DataType.Float8);
@@ -487,10 +490,14 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                             factryFunction = "mean";
                         }
                         if (TIME_WEIGHTED_AVERAGE.equals(factryFunction) && options.getTimeRange().isPresent()) {
-                            pointCount += queryTimeWeightedAverage(uuid, source, key, period, options, processor);
-                        } else {
+                            pointCount += queryTimeWeightedAverage(uuid, source, key, period, periodMs, options,
+                                    processor);
+                        } else if ("count".equals(factryFunction) || TIME_WEIGHTED_AVERAGE.equals(factryFunction)) {
                             pointCount += querySingleAggregate(uuid, source, key, factryFunction, period, options,
                                     processor);
+                        } else {
+                            pointCount += queryEveryBucket(uuid, source, key, List.of(factryFunction), period,
+                                    periodMs, options, processor);
                         }
                     }
                 } catch (Exception e) {
@@ -648,10 +655,12 @@ public class FactryQueryEngine extends AbstractQueryEngine {
 
     /**
      * Ignition's "Average": Factry's twa over the Good samples (see {@link #aggregateRequest}),
-     * up to now.
+     * up to now, with a point for every bucket. Ignition fills a bucket without one with a
+     * neighbouring value marked Good, so the buckets before the first Good sample and after now
+     * get a Bad point without a value instead.
      */
     private int queryTimeWeightedAverage(
-            String uuid, QualifiedPath source, AggregatedQueryKey key, String period,
+            String uuid, QualifiedPath source, AggregatedQueryKey key, String period, long periodMs,
             AggregatedQueryOptions options, AggregatedPointProcessor processor) {
         long startMs = options.getTimeRange().get().startTime().toEpochMilli();
         long rangeEndMs = options.getTimeRange().get().endTime().toEpochMilli();
@@ -659,22 +668,32 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         // while Ignition's own Average has none there. Factry weights the last bucket up to the
         // query end, so the current bucket counts up to now.
         long endMs = Math.min(rangeEndMs, now.getAsLong());
-        if (endMs <= startMs) {
-            return 0;
-        }
-        QueryTimeseriesResponse reply = grpcClient.queryTimeseries(withRange(
-                aggregateRequest(uuid, TIME_WEIGHTED_AVERAGE, period), startMs, endMs).build());
-        int count = 0;
-        for (Series series : reply.getSeriesList()) {
-            for (SeriesPoint pt : series.getDataPointsList()) {
-                processor.onPointAvailable(key,
-                        AggregatedDataPoint.<Object, AggregationType>builder(source, key.aggregationType())
-                                .value(protoValueToJava(pt.getValue()))
-                                .quality(QualityCode.Good)
-                                .timestamp(Instant.ofEpochMilli(pt.getTimestamp()))
-                                .build());
-                count++;
+        Map<Long, Object> values = new HashMap<>();
+        if (endMs > startMs) {
+            QueryTimeseriesResponse reply = grpcClient.queryTimeseries(withRange(
+                    aggregateRequest(uuid, TIME_WEIGHTED_AVERAGE, period), startMs, endMs).build());
+            for (Series series : reply.getSeriesList()) {
+                for (SeriesPoint pt : series.getDataPointsList()) {
+                    Object value = protoValueToJava(pt.getValue());
+                    if (value instanceof Double d && Double.isFinite(d)) {
+                        values.put(pt.getTimestamp(), value);
+                    }
+                }
             }
+        }
+        int count = 0;
+        for (long b = startMs; b < rangeEndMs; b += periodMs) {
+            Object value = b < endMs ? values.get(b) : null;
+            processor.onPointAvailable(key,
+                    AggregatedDataPoint.<Object, AggregationType>builder(source, key.aggregationType())
+                            // A Bad bucket has no value. Not NaN: the Power Chart streams history
+                            // as strict JSON, which throws at a NaN and cuts the response off. A
+                            // null reads as 0.0 in a Float column, but its quality stays Bad.
+                            .value(value)
+                            .quality(value == null ? QualityCode.Bad : QualityCode.Good)
+                            .timestamp(Instant.ofEpochMilli(b))
+                            .build());
+            count++;
         }
         return count;
     }
@@ -718,73 +737,194 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                         .build());
     }
 
-    private int queryMinMax(
-            String uuid, QualifiedPath source, AggregatedQueryKey key,
-            String period, AggregatedQueryOptions options,
+    /** Per bucket and status, the last sample: says which statuses a bucket holds. */
+    static QueryTimeseriesRequest.Builder bucketStatusRequest(String uuid, String period) {
+        return perStatusRequest(uuid, "last", period);
+    }
+
+    /** One aggregate per bucket and status, without fill. */
+    private static QueryTimeseriesRequest.Builder perStatusRequest(String uuid, String function, String period) {
+        return QueryTimeseriesRequest.newBuilder()
+                .addMeasurementUUIDs(uuid)
+                .addGroupBy("status")
+                .setAggregation(Aggregation.newBuilder().setName(function).setPeriod(period).setFillType("none").build());
+    }
+
+    /** The last sample before {@code startMs} (end is exclusive), one per status series. */
+    static QueryTimeseriesRequest sampleBeforeRequest(String uuid, long startMs) {
+        return QueryTimeseriesRequest.newBuilder()
+                .addMeasurementUUIDs(uuid)
+                .addGroupBy("status")
+                .setStart(Timestamps.fromMillis(0))
+                .setEnd(Timestamps.fromMillis(startMs))
+                .setDesc(true)
+                .setLimit(1)
+                .build();
+    }
+
+    /**
+     * Most reads of the sample before a bucket per pen, after the first bucket with samples (see
+     * {@link BucketFill}).
+     */
+    static final int SAMPLE_BEFORE_READS_PER_PEN = 10;
+
+    /**
+     * An aggregate other than Average and Count, with a point for every bucket (see
+     * {@link BucketFill}). Factry gives the aggregate per bucket and status; only its Good series
+     * count. A {@code last} per status says which statuses each bucket holds and the value held
+     * after it, and the sample before a bucket fills the empty buckets at the start.
+     *
+     * @param functions the Factry functions; each bucket gets one point per function, in order
+     */
+    private int queryEveryBucket(
+            String uuid, QualifiedPath source, AggregatedQueryKey key, List<String> functions,
+            String period, long periodMs, AggregatedQueryOptions options,
             AggregatedPointProcessor processor) {
+        TimeRange range = options.getTimeRange()
+                .orElseThrow(() -> new IllegalArgumentException("an aggregated read needs a time range"));
+        long startMs = range.startTime().toEpochMilli();
+        long rangeEndMs = range.endTime().toEpochMilli();
+        long nowMs = now.getAsLong();
+        // Stop at now, as Average does: buckets after now are Bad, and Factry's buckets start at
+        // the query start, so a shorter end does not move them.
+        long endMs = Math.min(rangeEndMs, nowMs);
 
-        // Query min and max separately, grouped by status and keeping only the Good series so
-        // bad/uncertain samples don't skew the min/max (see querySingleAggregate).
-        QueryTimeseriesRequest.Builder minReqBuilder = QueryTimeseriesRequest.newBuilder()
-                .addMeasurementUUIDs(uuid)
-                .addGroupBy("status")
-                .setAggregation(Aggregation.newBuilder().setName("min").setPeriod(period).setFillType("none").build());
-        QueryTimeseriesRequest.Builder maxReqBuilder = QueryTimeseriesRequest.newBuilder()
-                .addMeasurementUUIDs(uuid)
-                .addGroupBy("status")
-                .setAggregation(Aggregation.newBuilder().setName("max").setPeriod(period).setFillType("none").build());
-
-        options.getTimeRange().ifPresent(tr -> {
-            long startMs = tr.startTime().toEpochMilli();
-            long endMs = tr.endTime().toEpochMilli();
-            minReqBuilder.setStart(Timestamps.fromMillis(startMs)).setEnd(Timestamps.fromMillis(endMs));
-            maxReqBuilder.setStart(Timestamps.fromMillis(startMs)).setEnd(Timestamps.fromMillis(endMs));
-        });
-
-        QueryTimeseriesResponse minReply = grpcClient.queryTimeseries(minReqBuilder.build());
-        QueryTimeseriesResponse maxReply = grpcClient.queryTimeseries(maxReqBuilder.build());
-
-        // Collect min values by timestamp (Good series only)
-        Map<Long, Object> minValues = new HashMap<>();
-        for (Series series : minReply.getSeriesList()) {
-            if (!isGoodStatus(seriesStatus(series))) {
-                continue;
+        Map<Long, BucketFill.Status> statuses = new HashMap<>();
+        List<Map<Long, Object>> good = new ArrayList<>();
+        if (endMs > startMs) {
+            for (Series series : grpcClient.queryTimeseries(withRange(
+                    bucketStatusRequest(uuid, period), startMs, endMs).build()).getSeriesList()) {
+                boolean isGood = isGoodStatus(seriesStatus(series));
+                for (SeriesPoint pt : series.getDataPointsList()) {
+                    statuses.computeIfAbsent(pt.getTimestamp(), t -> new BucketFill.Status())
+                            .add(isGood, protoValueToJava(pt.getValue()));
+                }
             }
-            for (SeriesPoint pt : series.getDataPointsList()) {
-                minValues.put(pt.getTimestamp(), protoValueToJava(pt.getValue()));
+            for (String function : functions) {
+                // LastValue takes its value from the buckets below.
+                good.add("last".equals(function) ? Map.of()
+                        : goodAggregate(function, grpcClient.queryTimeseries(withRange(
+                                perStatusRequest(uuid, function, period), startMs, endMs).build())));
             }
         }
 
-        // Emit min/max pairs for each bucket (Good series only)
+        List<BucketFill.Bucket> buckets = BucketFill.fill(startMs, rangeEndMs, periodMs, nowMs, statuses,
+                ts -> samplesBefore(uuid, ts), SAMPLE_BEFORE_READS_PER_PEN, functions.contains("last"));
         int count = 0;
-        for (Series series : maxReply.getSeriesList()) {
-            if (!isGoodStatus(seriesStatus(series))) {
-                continue;
-            }
-            for (SeriesPoint pt : series.getDataPointsList()) {
-                long ts = pt.getTimestamp();
-                Instant timestamp = Instant.ofEpochMilli(ts);
-                Object minVal = minValues.get(ts);
-                Object maxVal = protoValueToJava(pt.getValue());
-
-                // Emit min point
-                if (minVal != null) {
-                    processor.onPointAvailable(key,
-                            AggregatedDataPoint.<Object, AggregationType>builder(source, key.aggregationType())
-                                    .value(minVal).quality(QualityCode.Good).timestamp(timestamp).build());
-                    count++;
+        for (BucketFill.Bucket bucket : buckets) {
+            for (int f = 0; f < functions.size(); f++) {
+                String function = functions.get(f);
+                Object value = switch (bucket.kind()) {
+                    case GOOD_SAMPLES -> "last".equals(function) ? bucket.value() : good.get(f).get(bucket.start());
+                    case HELD -> heldValue(function, bucket.value());
+                    case BAD -> null;
+                };
+                // No value is a Bad point. Not NaN: the Power Chart streams history as strict
+                // JSON, which throws at a NaN (a variance of one sample can be one). A null
+                // reads as 0.0 in a Float column, but its quality stays Bad.
+                if (value instanceof Double d && !Double.isFinite(d)) {
+                    value = null;
                 }
-
-                // Emit max point
-                if (maxVal != null) {
-                    processor.onPointAvailable(key,
-                            AggregatedDataPoint.<Object, AggregationType>builder(source, key.aggregationType())
-                                    .value(maxVal).quality(QualityCode.Good).timestamp(timestamp).build());
-                    count++;
-                }
+                processor.onPointAvailable(key,
+                        AggregatedDataPoint.<Object, AggregationType>builder(source, key.aggregationType())
+                                .value(value)
+                                .quality(value == null ? QualityCode.Bad
+                                        : exact(function, bucket, statuses.get(bucket.start())) ? QualityCode.Good
+                                        : QualityCode.Uncertain)
+                                .timestamp(Instant.ofEpochMilli(bucket.start()))
+                                .build());
+                count++;
             }
         }
         return count;
+    }
+
+    /**
+     * Whether a bucket's value is right. With several Good statuses in one bucket ("Good",
+     * "GoodLocalOverride"; only data from other collectors has them), Factry aggregates each on
+     * its own: min, max, sum and count combine exactly, a mean, spread, variance or standard
+     * deviation does not, and LastValue is exact only once the latest Good sample was read.
+     */
+    private static boolean exact(String function, BucketFill.Bucket bucket, BucketFill.Status status) {
+        if (bucket.kind() != BucketFill.Kind.GOOD_SAMPLES) {
+            return true;
+        }
+        return switch (function) {
+            case "last" -> bucket.exact();
+            case "min", "max", "sum", "count" -> true;
+            default -> status == null || status.goodSeries <= 1;
+        };
+    }
+
+    /**
+     * What an empty bucket of a tag holding a Good value gets, as Ignition's own aggregates
+     * answer for a block without samples: the value itself, a spread of 0, and no sum, variance
+     * or standard deviation (null, so a Bad point).
+     */
+    private static Object heldValue(String function, Object held) {
+        return switch (function) {
+            case "spread" -> 0.0;
+            case "sum", "variance", "stddev" -> null;
+            // Factry's mean of a Boolean is a number (the fraction true), so hold it as one.
+            case "mean" -> held instanceof Boolean b ? (b ? 1.0 : 0.0) : held;
+            default -> held;
+        };
+    }
+
+    /**
+     * The aggregate over the Good samples per bucket, from a reply grouped by status. Bad and
+     * Uncertain series are left out so they don't blend into the value. A bucket with several
+     * Good statuses ("Good", "GoodLocalOverride", ...) gets one value: the smallest minimum, the
+     * largest maximum, the summed sum or count, else the value of one of them.
+     */
+    private static Map<Long, Object> goodAggregate(String function, QueryTimeseriesResponse reply) {
+        Map<Long, Object> out = new HashMap<>();
+        for (Series series : reply.getSeriesList()) {
+            if (!isGoodStatus(seriesStatus(series))) {
+                continue;
+            }
+            for (SeriesPoint pt : series.getDataPointsList()) {
+                Object value = protoValueToJava(pt.getValue());
+                // Factry answers some buckets without a value (stddev of one sample): no value
+                // there, so the bucket is Bad.
+                if (value != null) {
+                    out.merge(pt.getTimestamp(), value, (a, b) -> combine(function, a, b));
+                }
+            }
+        }
+        return out;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static Object combine(String function, Object a, Object b) {
+        if (a instanceof Number x && b instanceof Number y) {
+            return switch (function) {
+                case "min" -> Math.min(x.doubleValue(), y.doubleValue());
+                case "max" -> Math.max(x.doubleValue(), y.doubleValue());
+                case "sum", "count" -> x.doubleValue() + y.doubleValue();
+                default -> a;
+            };
+        }
+        if (a instanceof Comparable x && b != null && a.getClass() == b.getClass()) {
+            return switch (function) {
+                case "min" -> x.compareTo(b) <= 0 ? a : b;
+                case "max" -> x.compareTo(b) >= 0 ? a : b;
+                default -> a;
+            };
+        }
+        return a;
+    }
+
+    /** The last sample of each status before {@code ts}. */
+    private List<BucketFill.Sample> samplesBefore(String uuid, long ts) {
+        List<BucketFill.Sample> out = new ArrayList<>();
+        for (Series series : grpcClient.queryTimeseries(sampleBeforeRequest(uuid, ts)).getSeriesList()) {
+            boolean isGood = isGoodStatus(seriesStatus(series));
+            for (SeriesPoint pt : series.getDataPointsList()) {
+                out.add(new BucketFill.Sample(pt.getTimestamp(), protoValueToJava(pt.getValue()), isGood));
+            }
+        }
+        return out;
     }
 
     static String toFactryAggregateFunction(String name) {
@@ -834,6 +974,27 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         if (seconds > 0) sb.append(seconds).append("s");
 
         return sb.length() > 0 ? sb.toString() : "1m";
+    }
+
+    private static final java.util.regex.Pattern DURATION = java.util.regex.Pattern.compile("(\\d+)(ms|h|m|s)");
+
+    /** The length of a period from {@link #timeWindowToPeriod} ("1h", "1m30s", "600ms"), in ms. */
+    static long periodMillis(String period) {
+        java.util.regex.Matcher m = DURATION.matcher(period);
+        long total = 0;
+        while (m.find()) {
+            long n = Long.parseLong(m.group(1));
+            total += switch (m.group(2)) {
+                case "h" -> n * 3_600_000;
+                case "m" -> n * 60_000;
+                case "s" -> n * 1000;
+                default -> n;
+            };
+        }
+        if (total <= 0) {
+            throw new IllegalArgumentException("Not a period: " + period);
+        }
+        return total;
     }
 
     @Override
