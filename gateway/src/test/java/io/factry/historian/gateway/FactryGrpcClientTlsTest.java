@@ -88,6 +88,21 @@ class FactryGrpcClientTlsTest {
                 "Combined store must keep the system CAs and add the Factry CA");
     }
 
+    /**
+     * The bundled certificate used to be a 2022 leaf for historian.factry.local, trusted as an anchor
+     * for every server: it matched no current Factry. It must be Factry's root CA, used only when
+     * the token says Factry serves its built-in certificate.
+     */
+    @Test
+    void bundledCertificateIsFactrysRootCa() {
+        List<X509Certificate> bundled = FactryGrpcClient.bundledFactryCa();
+        assertEquals(1, bundled.size());
+        X509Certificate ca = bundled.get(0);
+        assertEquals(ca.getSubjectX500Principal(), ca.getIssuerX500Principal(), "a root CA signs itself");
+        assertTrue(ca.getSubjectX500Principal().getName().contains("O=FACTRY BVBA CA"));
+        assertFalse(ca.getSubjectX500Principal().getName().contains("historian.factry.local"));
+    }
+
     // --- parseCaCertificates ---
 
     @Test

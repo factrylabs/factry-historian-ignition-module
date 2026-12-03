@@ -86,6 +86,22 @@ public class FactryGrpcClient {
                 tlsLabel(useTls, skipTlsVerification), host, port, collectorUUID);
     }
 
+    /** Stub for the tests: the certificate claim and Factry's CA are not used yet. */
+    FactryGrpcClient(String host, int port, String collectorUUID, String token,
+                     boolean useTls, boolean skipTlsVerification, String customCaCert,
+                     boolean factryCertificate, List<X509Certificate> factryCa) {
+        this(host, port, collectorUUID, token, useTls, skipTlsVerification, customCaCert);
+    }
+
+    /** Stub for the tests: the bundled certificate. */
+    static List<X509Certificate> bundledFactryCa() {
+        try (InputStream in = FactryGrpcClient.class.getClassLoader().getResourceAsStream(CA_CERT_RESOURCE)) {
+            return parseCaCertificates(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     /**
      * Netty's HTTP/2 frame logger writes every request header at DEBUG, the collector token
      * included. Giving it its own INFO level stops a broad io.grpc or root DEBUG from reaching it.
