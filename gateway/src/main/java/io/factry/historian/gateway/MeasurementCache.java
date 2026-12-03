@@ -478,7 +478,23 @@ public class MeasurementCache {
          * Creating another would only add a Discovered duplicate, so the values are discarded
          * until the measurement is Active, from the first cache refresh after that.
          */
-        NOT_ACTIVE
+        NOT_ACTIVE,
+        /** Stub: not given yet. */
+        OTHER_COLLECTOR
+    }
+
+    /** Stub: the collector is not checked yet. */
+    static WriteRefusal writeRefusal(Measurement m, String collectorUUID) {
+        return writeRefusal(m);
+    }
+
+    /** Stub: the collector is not checked yet. */
+    public WriteRefusal writeRefusal(String tagPath, String collectorUUID) {
+        return writeRefusal(tagPath);
+    }
+
+    /** Stub: nothing to forget yet. */
+    public void clearWriteRefusals() {
     }
 
     /**
