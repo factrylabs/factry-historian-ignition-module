@@ -96,7 +96,7 @@ abstract class HeldInit<P extends DataPoint<?>, K extends DataPointQueryKey>
         initialized = true;
         if (context == null || context instanceof DefaultProcessingContext) {
             // Rebuilt as a DefaultProcessingContext, the type mapKeysToNodes hands over, so code
-            // that reads its properties keeps working.
+            // that reads its properties keeps working. No context means no key resolved at all.
             DefaultProcessingContext.Builder<K, DataPointType> builder = DefaultProcessingContext.builder();
             if (context instanceof DefaultProcessingContext<K, DataPointType> given) {
                 given.properties().forEach((key, props) -> {
@@ -135,9 +135,16 @@ abstract class HeldInit<P extends DataPoint<?>, K extends DataPointQueryKey>
         processor.onComplete();
     }
 
+    /**
+     * mapKeysToNodes reports "no nodes found" here when every key is unknown. The engine then
+     * gives every key Bad_NotFound instead, which ends the read at once; passed on, the error
+     * builds no columns and Ignition waits 5 s for them.
+     */
     @Override
     public void onError(QualityCode quality) {
-        processor.onError(quality);
+        if (initialized) {
+            processor.onError(quality);
+        }
     }
 
     @Override
