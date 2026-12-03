@@ -485,6 +485,11 @@ public class MeasurementCache {
         logger.debug("Cached metadata for '{}': {}", tagPath, properties);
     }
 
+    /** Drop the cached metadata of a tag that Ignition retired or renamed. */
+    public void forgetMetadata(String tagPath) {
+        tagMetadata.remove(tagPath);
+    }
+
     /** Ignition tag property that holds the tag's data type (e.g. "Float8"). */
     static final String IGNITION_DATA_TYPE = "dataType";
 
