@@ -177,7 +177,7 @@ A Java `record` that defines the **Gateway UI form** for creating/editing a hist
 
 | Field | Category | Type | Default |
 |-------|----------|------|---------|
-| `token` | Connection | textarea | *(empty)* |
+| `collectorToken` | Connection | secret (Embedded or Referenced) | *(none)* |
 | `useTls` | Connection | checkbox | `true` |
 | `skipTlsVerification` | Connection | checkbox | `false` |
 | `batchSize` | Advanced | number | `100` |
@@ -188,6 +188,12 @@ A Java `record` that defines the **Gateway UI form** for creating/editing a hist
 The `toSettings()` / `fromSettings()` methods convert between the UI record and the internal `FactryHistorianSettings` object.
 
 **Note:** The token is the only required connection field. Host, port, and collector UUID are extracted from the JWT automatically.
+
+**Collector token as a secret:** `collectorToken` is a `SecretConfig`: Embedded (encrypted with the gateway's system key) or Referenced (read from a secret provider). `FactryHistoryProvider.resolveToken` reads it at start and on every settings change. An older profile's plain `token` is still used while `collectorToken` is not set, with one WARN per start; `FactryHistorianExtensionPoint.encode` drops it once `collectorToken` is set. Downgrading after such a save loses the token.
+
+The extension point's `validate` refuses only an Embedded value that is not a collector token: Ignition runs it on every decode, and a refused decode does not load the profile at all.
+
+Ignition fires no change for a save without changes, so a Referenced token is read again when Factry refuses the one in use. A token that cannot be read at start (its provider not up yet) does not fail the start: the status says "Collector token cannot be read", every connection check tries again, and the client points at an `.invalid` host meanwhile. Saves and these reloads are synchronized.
 
 ### `FactryHistorianSettings.java`
 

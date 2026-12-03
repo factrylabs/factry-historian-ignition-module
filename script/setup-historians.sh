@@ -33,7 +33,9 @@ create_historian() {
 
     mkdir -p "$dir"
 
-    # config.json — historian settings
+    # config.json — historian settings. The token goes in as plain text: an Embedded secret
+    # needs the gateway's key, which this script does not have. The module warns about it at
+    # every start until the profile is saved once with the token under Collector Token.
     cat > "$dir/config.json" << EOF
 {
   "profile": {
