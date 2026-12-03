@@ -155,6 +155,20 @@ class ReadErrorTest {
     }
 
     @Test
+    void rawReadThatFactryRejectsForOnePenMarksOnlyThatPen() throws Exception {
+        startEngine(true);
+        failQueriesOf("uuid-2");
+
+        Dataset ds = raw("a", "b");
+
+        assertOnlySecondPenFailed(ds);
+        // The same rows as pen a alone: the failed pen adds none of its own.
+        assertEquals(5, ds.rows.size(), ds::toString);
+        assertEquals(START, ds.time(0), ds::toString);
+        assertEquals(4.0, ((Number) ds.rows.get(ds.rows.size() - 1)[1]).doubleValue(), ds::toString);
+    }
+
+    @Test
     void averageWithOnePenRejectedKeepsTheTimeWeightedPathForTheOther() throws Exception {
         // Average has its own path (Good-time twa, a point for every bucket, a Bad bucket without
         // a value). A pen Factry refuses there must still be a null Bad_Failure column, and no

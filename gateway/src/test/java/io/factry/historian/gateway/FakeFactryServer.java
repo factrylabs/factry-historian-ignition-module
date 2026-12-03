@@ -27,6 +27,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -110,6 +111,8 @@ final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements 
     volatile int maxAnswerBytes = Integer.MAX_VALUE;
     /** Answers every page from the start, like a Factry that does not support offset. */
     volatile boolean ignoreOffset = false;
+    /** QueryTimeseries calls past the first page (offset above 0) that include one of these fail. */
+    final Set<String> failingPastFirstPage = ConcurrentHashMap.newKeySet();
 
     /** Adds an Active measurement of this collector without settings and returns its UUID. */
     String addMeasurement(String name, String datatype) {
@@ -133,6 +136,11 @@ final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements 
     public void queryTimeseries(QueryTimeseriesRequest request,
                                 StreamObserver<QueryTimeseriesResponse> observer) {
         queries.add(request);
+        if (request.getOffset() > 0
+                && request.getMeasurementUUIDsList().stream().anyMatch(failingPastFirstPage::contains)) {
+            observer.onError(Status.INTERNAL.withDescription("query failed").asRuntimeException());
+            return;
+        }
         long start = request.hasStart()
                 ? com.google.protobuf.util.Timestamps.toMillis(request.getStart()) : Long.MIN_VALUE;
         long end = request.hasEnd()
