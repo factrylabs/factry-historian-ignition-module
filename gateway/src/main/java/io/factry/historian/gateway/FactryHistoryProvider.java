@@ -417,6 +417,11 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     }
 
     private void sendHealthUpdate() {
+        sendHealthUpdate(grpcClient, writeHealth);
+    }
+
+    /** Stub: always Collecting, as before. */
+    static void sendHealthUpdate(FactryGrpcClient grpcClient, WriteHealth writeHealth) {
         try {
             var update = io.factry.historian.proto.HealthUpdate.newBuilder()
                     .setHealth("Collecting")

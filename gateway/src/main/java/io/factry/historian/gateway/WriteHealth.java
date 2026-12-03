@@ -162,6 +162,11 @@ final class WriteHealth {
         return ProfileStatus.RUNNING;
     }
 
+    /** Stub: always Collecting, as before. */
+    synchronized String health() {
+        return "Collecting";
+    }
+
     /** Failed writes spread over the interval, not one failure and then silence. */
     private boolean failing() {
         return failingSince != null && lastFailedAt - failingSince >= FAILING_AFTER_MS;
