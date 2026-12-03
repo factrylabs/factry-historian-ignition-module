@@ -318,7 +318,7 @@ class PointWriter {
             if (measurementUUID == null || measurementUUID.isEmpty()) {
                 // Trigger async measurement creation if not already in progress
                 if (asyncArrayCreations.add(basePath)) {
-                    String elementType = MeasurementCache.toFactryDataType(firstElement.value);
+                    String elementType = measurementCache.dataTypeFor(basePath, firstElement.value);
                     String arrayDataType = "[]" + (elementType != null ? elementType : "string");
                     logger.info("Array measurement '" + basePath + "' not in cache, creating asynchronously (" + arrayDataType + ")");
                     Thread creator = new Thread(() -> {
