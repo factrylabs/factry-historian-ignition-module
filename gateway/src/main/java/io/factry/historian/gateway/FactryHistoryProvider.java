@@ -84,6 +84,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         this.activeToken = token;
         this.metrics = new HistorianMetrics();
         this.writeHealth = new WriteHealth(historianName);
+        writeHealth.connection(settings.usesTls(), settings.usesFactryCertificate());
 
         // Without a token the client points nowhere (".invalid" never resolves) until it is read.
         this.grpcClient = new FactryGrpcClient(
@@ -314,6 +315,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
                 newSettings.getCustomCaCert(),
                 newSettings.usesFactryCertificate()
         );
+        writeHealth.connection(newSettings.usesTls(), newSettings.usesFactryCertificate());
         this.activeToken = token;
         this.tokenUnreadable = null;
         // Judge and log refusals of writes afresh; before the refresh, which can throw.

@@ -499,6 +499,64 @@ public class FactryGrpcClient {
         return "TLS, certificate checked against the system CAs";
     }
 
+    /**
+     * What to change when the connection check fails on TLS, from the cause gRPC reports, or empty.
+     * Ends without a space; starts with one when not empty.
+     *
+     * @param tls               whether the client used TLS
+     * @param factryCertificate the token says Factry serves its built-in certificate, which makes
+     *                          the client use TLS whatever Plain Text says
+     */
+    static String tlsHint(Status status, boolean tls, boolean factryCertificate) {
+        String causes = causes(status);
+        if (causes.contains("not an SSL/TLS record") || causes.contains("NotSslRecordException")) {
+            if (factryCertificate) {
+                return " The server does not answer with TLS, but the token says Factry serves its built-in"
+                        + " certificate, so the module uses TLS. If Factry's gRPC TLS was turned off after the token"
+                        + " was made, make a new collector token. Otherwise check Host Override and Port Override, or"
+                        + " the grpc-port in the token.";
+            }
+            return " The server does not answer with TLS. Check Host Override and Port Override, or the grpc-port in"
+                    + " the token. If Factry's gRPC TLS is turned off (USE_SELF_SIGNED_CERTIFICATE=false) and nothing in"
+                    + " between ends TLS, turn on Plain Text (No TLS) if it is off, and turn off Skip TLS Verification"
+                    + " and clear Custom CA Certificate, which use TLS.";
+        }
+        // A plain text client against a TLS port gets only this; so does any dropped connection, so
+        // it is a hint only when the client did not use TLS.
+        if (!tls && causes.contains("Network closed for unknown reason")) {
+            return " Plain Text (No TLS) is on. If Factry, or a proxy in front of it, expects TLS, turn it off.";
+        }
+        if (causes.contains("signed by Factry's CA")) {
+            return " The certificate is signed by Factry's CA but is not Factry's built-in certificate, which names"
+                    + " only " + FACTRY_CERTIFICATE_NAME + " (the host the module connects to does not matter for"
+                    + " it). Check what serves this host and port.";
+        }
+        if (causes.contains("No subject alternative") || causes.contains("No name matching")) {
+            return " Factry's certificate does not name the host the module connects to. Set Host Override to a"
+                    + " name in the certificate, or give Factry a certificate for this host. If Custom CA"
+                    + " Certificate holds Factry's own CA, clear it: Factry's built-in certificate is checked"
+                    + " without it.";
+        }
+        if (causes.contains("CertificateExpiredException") || causes.contains("CertificateNotYetValidException")
+                || causes.contains("validity check failed")) {
+            return " Factry's certificate has expired or is not valid yet. Renew the certificate of Factry (or of"
+                    + " the proxy in front of it), and check the gateway's clock.";
+        }
+        if (causes.contains("PKIX path building failed") || causes.contains("unable to find valid certification path")) {
+            return " Factry's certificate is not signed by a CA the module trusts. If Factry, or a proxy in front"
+                    + " of it, has a certificate of its own, paste the CA that signed it in Custom CA Certificate.";
+        }
+        return "";
+    }
+
+    private static String causes(Status status) {
+        StringBuilder sb = new StringBuilder(String.valueOf(status.getDescription()));
+        for (Throwable t = status.getCause(); t != null && sb.length() < 10_000; t = t.getCause()) {
+            sb.append(' ').append(t.getClass().getName()).append(": ").append(t.getMessage());
+        }
+        return sb.toString();
+    }
+
     public void shutdown() {
         channelLock.writeLock().lock();
         try {

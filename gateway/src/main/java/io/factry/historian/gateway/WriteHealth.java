@@ -34,6 +34,9 @@ final class WriteHealth {
 
     /** Factry's answer to the last connection check; null until the first one. */
     private Status check;
+    /** How the client connects, for the hints in failure details; set by the provider. */
+    private volatile boolean tls = true;
+    private volatile boolean factryCertificate;
     /**
      * The check failures logged at WARN (kind and code), and whether the current failure was
      * one of them. Forgotten after the check passed for {@link #SUMMARY_EVERY_MS}, so a check
@@ -79,6 +82,12 @@ final class WriteHealth {
         prefix = "Historian '" + historianName + "': ";
     }
 
+    /** How the client connects now: TLS or plain text, and whether the token claims the built-in certificate. */
+    void connection(boolean tls, boolean factryCertificate) {
+        this.tls = tls;
+        this.factryCertificate = factryCertificate;
+    }
+
     /**
      * Record the connection check. A failure is logged once with its reason, the recovery once
      * after it; a check that comes and goes repeats neither (see {@link #loggedCheckFailures}).
@@ -93,7 +102,7 @@ final class WriteHealth {
         if (!status.isOk()) {
             CheckFailure failure = checkFailure(status);
             if (loggedCheckFailures.add(failure + ":" + status.getCode())) {
-                logger.warn(prefix + failure.details(status));
+                logger.warn(prefix + failure.details(status, tls, factryCertificate));
                 checkFailureLogged = true;
             } else if (wasPassing) {
                 checkFailureLogged = false;
@@ -183,7 +192,7 @@ final class WriteHealth {
         if (!check.isOk()) {
             CheckFailure failure = checkFailure(check);
             return new ProfileStatus(ProfileStatus.State.Errored, LocalizedString.createRaw(failure.message),
-                    failure.details(check));
+                    failure.details(check, tls, factryCertificate));
         }
         if (failing()) {
             // The gateway's historian page shows an Errored profile as "Error" with the details as
@@ -224,16 +233,11 @@ final class WriteHealth {
             this.details = details;
         }
 
-        String details(Status status) {
+        String details(Status status, boolean tls, boolean factryCertificate) {
             String what = details == null
                     ? sentence(status.getDescription()) + " The module reads it again with every connection check."
-                    : String.format(details, describe(status));
+                    : String.format(details, describe(status)) + FactryGrpcClient.tlsHint(status, tls, factryCertificate);
             return what + " Store and forward keeps the data until it can be stored.";
-        }
-
-        /** Stub for the tests: how the client connects is not used yet. */
-        String details(Status status, boolean tls, boolean factryCertificate) {
-            return details(status);
         }
     }
 
@@ -272,16 +276,35 @@ final class WriteHealth {
     /** Code, Factry's text and the underlying cause (an SSL or socket error says most). */
     static String describe(Status status) {
         StringBuilder sb = new StringBuilder(status.getCode().toString());
-        String description = status.getDescription();
-        if (description != null && !description.isEmpty()) {
+        String description = shorten(status.getDescription());
+        if (!description.isEmpty()) {
             sb.append(": ").append(description);
         }
         Throwable cause = status.getCause();
-        if (cause != null && cause.getMessage() != null
-                && (description == null || !description.contains(cause.getMessage()))) {
-            sb.append(": ").append(cause.getMessage());
+        String causeText = cause == null ? "" : shorten(cause.getMessage());
+        if (!causeText.isEmpty() && !description.contains(causeText)) {
+            sb.append(": ").append(causeText);
         }
         return sb.toString();
+    }
+
+    static final int MAX_TEXT = 200;
+    private static final java.util.regex.Pattern NETTY_PIPELINE =
+            java.util.regex.Pattern.compile("Channel Pipeline: \\[[^\\]]*\\]:?");
+
+    /**
+     * Netty's messages can run to thousands of characters: NotSslRecordException names the channel
+     * pipeline and dumps the whole reply in hex. The status tooltip and the log line need the gist.
+     */
+    static String shorten(String text) {
+        if (text == null) {
+            return "";
+        }
+        if (text.contains("not an SSL/TLS record")) {
+            return "not an SSL/TLS record";
+        }
+        String s = NETTY_PIPELINE.matcher(text).replaceAll("").replaceAll("\\s+", " ").trim();
+        return s.length() <= MAX_TEXT ? s : s.substring(0, MAX_TEXT) + "...";
     }
 
     private static String duration(long millis) {
