@@ -1,6 +1,7 @@
 package io.factry.historian.gateway;
 
 import com.inductiveautomation.historian.common.model.TimeRange;
+import com.inductiveautomation.historian.common.model.HistorianProperties;
 import com.inductiveautomation.historian.common.model.AggregationType;
 import com.inductiveautomation.historian.common.model.LegacyAggregateAdapter;
 import com.inductiveautomation.historian.common.model.TimeWindow;
@@ -397,7 +398,6 @@ public class FactryQueryEngine extends AbstractQueryEngine {
 
             // A measurement spans several status series. Each point carries its key and its
             // series' quality, so the points of all pens can be put in one time order.
-            record RawPt(RawQueryKey key, long ts, Object value, QualityCode quality) {}
             Map<String, List<RawPt>> pointsByUuid = new LinkedHashMap<>();
 
             // Read in pages: one answer for a long range does not fit in a gRPC message. Factry
@@ -539,12 +539,54 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                 // cut-short pen looks like a flat line. Fail like Ignition's own HistoryWriter does
                 // at its row limit.
                 if (collected > maxRawPoints) {
-                    throw new IllegalStateException("the range holds more than "
-                            + maxRawPoints + " points (query.raw.max.points). Use a shorter time range"
-                            + " or an aggregated query");
+                    throw overRawPointCap();
                 }
                 pending = new ArrayList<>(more);
                 offset += limit;
+            }
+
+            // Like Ignition's own historians (the Core Historian's seed values), each pen also gets
+            // its last sample before the start and its first after the end, at their own times
+            // and qualities, unless the query asks for none. An on-change tag then has a value at
+            // the start of a trend, also when it did not change inside the range. Two requests for
+            // all pens; a pen Factry refused has no column left to bound.
+            //
+            // Ignition 8.3.6 (historian 1.3.6) sets NO_SEED_VALUES on every raw read through its
+            // legacy query path (queryTagHistory), so there an explicit includeBoundingValues=True
+            // (YES_BOUND_VALUES) has to win over it, as in Ignition's legacy loaders.
+            boolean yesBounds = options.getExtendedPropertyValue(HistorianProperties.YES_BOUND_VALUES).orElse(false);
+            if (options.getTimeRange().isPresent()
+                    && !options.getExtendedPropertyValue(HistorianProperties.NO_BOUND_VALUES).orElse(false)
+                    && (yesBounds || !options.getExtendedPropertyValue(HistorianProperties.NO_SEED_VALUES).orElse(false))) {
+                List<String> bounded = new ArrayList<>(measurementUUIDs);
+                bounded.removeAll(refused);
+                long rangeStart = options.getTimeRange().get().startTime().toEpochMilli();
+                long rangeEnd = options.getTimeRange().get().endTime().toEpochMilli();
+                List<Map<String, RawPt>> bounds = new ArrayList<>();
+                bounds.add(boundingPoints(sampleBeforeRequest(bounded, rangeStart), true, uuidToKeyMap));
+                // Nothing is stored after now, so a range that ends later has no value after it.
+                long nowMs = now.getAsLong();
+                if (rangeEnd < nowMs) {
+                    bounds.add(boundingPoints(QueryTimeseriesRequest.newBuilder()
+                            .addAllMeasurementUUIDs(bounded).addGroupBy("status")
+                            .setStart(Timestamps.fromMillis(rangeEnd)).setEnd(Timestamps.fromMillis(nowMs))
+                            .setLimit(1).build(), false, uuidToKeyMap));
+                }
+                for (Map<String, RawPt> byUuid : bounds) {
+                    for (Map.Entry<String, RawPt> e : byUuid.entrySet()) {
+                        List<RawPt> pts = pointsByUuid.computeIfAbsent(e.getKey(), k -> new ArrayList<>());
+                        // The range end is exclusive, so the value after it is a new sample; a
+                        // Factry that included the end would otherwise give that sample twice.
+                        if (pts.stream().noneMatch(p -> p.ts() == e.getValue().ts())) {
+                            pts.add(e.getValue());
+                            collected++;
+                        }
+                    }
+                }
+                // The cap bounds every point the read holds, these too.
+                if (collected > maxRawPoints) {
+                    throw overRawPointCap();
+                }
             }
 
             // Ignition's raw reader builds wide rows from one stream: each point closes the rows up
@@ -559,6 +601,8 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                 it.remove();
             }
             merged.sort(Comparator.comparingLong(RawPt::ts));
+            // The value before the start comes first and the one after the end last, as in the
+            // Core Historian's limit over its seeded query.
             if (returnSize != null && merged.size() > returnSize) {
                 merged = merged.subList(0, returnSize);
             }
@@ -586,6 +630,53 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             processor.onError(e);
             throw readFailed(e);
         }
+    }
+
+    private IllegalStateException overRawPointCap() {
+        return new IllegalStateException("the range holds more than " + maxRawPoints
+                + " points (query.raw.max.points). Use a shorter time range or an aggregated query");
+    }
+
+    /** One raw point of a pen, with its series' quality. */
+    private record RawPt(RawQueryKey key, long ts, Object value, QualityCode quality) {}
+
+    /**
+     * Per pen UUID, the latest ({@code latest}) or earliest sample in a request with limit 1 grouped by
+     * status: Factry applies the limit to each series, so it answers one sample per pen and
+     * status. None when Factry refuses the request: the range itself was read, and a missing
+     * bound is better than a failed read.
+     */
+    private Map<String, RawPt> boundingPoints(QueryTimeseriesRequest request, boolean latest,
+                                              Map<String, RawQueryKey> uuidToKeyMap) {
+        if (request.getMeasurementUUIDsCount() == 0) {
+            return Map.of();
+        }
+        QueryTimeseriesResponse reply;
+        try {
+            reply = grpcClient.queryTimeseries(request);
+        } catch (StatusRuntimeException e) {
+            // Factry itself cannot be read: fail like the main read does, not with a range that
+            // silently lost its bounds.
+            if (failsEveryPen(e)) {
+                throw e;
+            }
+            logger.warn("Could not read the values around the range, returning the range without them: "
+                    + e.getMessage());
+            return Map.of();
+        }
+        Map<String, RawPt> byUuid = new LinkedHashMap<>();
+        for (Series series : reply.getSeriesList()) {
+            RawQueryKey key = uuidToKeyMap.get(series.getMeasurementUUID());
+            if (key == null || series.getDataPointsCount() == 0) {
+                continue;
+            }
+            SeriesPoint pt = series.getDataPoints(0);
+            RawPt p = new RawPt(key, pt.getTimestamp(), protoValueToJava(pt.getValue()),
+                    statusToQuality(seriesStatus(series)));
+            byUuid.merge(series.getMeasurementUUID(), p,
+                    (a, b) -> (latest ? b.ts() > a.ts() : b.ts() < a.ts()) ? b : a);
+        }
+        return byUuid;
     }
 
     /**
@@ -1035,8 +1126,17 @@ public class FactryQueryEngine extends AbstractQueryEngine {
 
     /** The last sample before {@code startMs} (end is exclusive), one per status series. */
     static QueryTimeseriesRequest sampleBeforeRequest(String uuid, long startMs) {
+        return sampleBeforeRequest(List.of(uuid), startMs);
+    }
+
+    /**
+     * The same for several measurements in one request: Factry applies the limit per measurement
+     * and status. It scans from epoch 0, so on a large database it can be the slowest request of
+     * a read.
+     */
+    static QueryTimeseriesRequest sampleBeforeRequest(Collection<String> uuids, long startMs) {
         return QueryTimeseriesRequest.newBuilder()
-                .addMeasurementUUIDs(uuid)
+                .addAllMeasurementUUIDs(uuids)
                 .addGroupBy("status")
                 .setStart(Timestamps.fromMillis(0))
                 .setEnd(Timestamps.fromMillis(startMs))
