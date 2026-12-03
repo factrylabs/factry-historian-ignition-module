@@ -75,6 +75,15 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
             return new Connection(s.getHost(), s.getPort(), s.getCollectorUUID(), token, s.usesTls(),
                     s.isSkipTlsVerification(), s.getCustomCaCert(), s.usesFactryCertificate());
         }
+
+        /** Without the token, which equals() still compares. */
+        @Override
+        public String toString() {
+            return "Connection[host=" + host + ", port=" + port + ", collectorUUID=" + collectorUUID
+                    + ", tls=" + tls + ", skipTlsVerification=" + skipTlsVerification
+                    + ", customCaCert=" + (customCaCert == null || customCaCert.isBlank() ? "none" : "set")
+                    + ", factryCertificate=" + factryCertificate + "]";
+        }
     }
 
     private volatile Connection connection;
