@@ -240,6 +240,8 @@ Implements `HistoricalNode` — the Ignition SDK's representation of a browsable
 - `"number"` → `DataType.Float8`
 - `"string"` → `DataType.String`
 
+It also carries the tag's Ignition data type and Deadband Style, when known, to pick how empty buckets are filled (`derivedFill`, see **Fill per Deadband Style** under `FactryQueryEngine.java`).
+
 ### `ModuleProperties.java`
 
 **Location:** `gateway/src/main/java/.../gateway/ModuleProperties.java`
@@ -307,15 +309,22 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 | StdDev | `stddev` |
 | MinMax | queries `min` and `max` separately, a pair per bucket |
 
-**Average** is time-weighted, as Ignition's own: each value counts until the next sample, also a value from before the range. Factry's `twa` is only right with fill `previous`. It refuses group by, so a tag filter keeps the samples with status exactly `Good`: Bad values stay out, but the last Good value is held through Bad time, and Good sub-statuses are left out. The range stops at now. Every bucket gets a point: the buckets before the first Good sample and after now get a Bad point without a value. Boolean and String tags keep `mean`, as `twa` refuses them. One request per pen.
+**Average** is time-weighted, as Ignition's own: each value counts until the next sample, also a value from before the range. Factry's `twa` is only right with fill `previous`. It refuses group by, so a tag filter keeps the samples with status exactly `Good`: Bad values stay out, but the last Good value is held through Bad time, and Good sub-statuses are left out. The range stops at now. Every bucket gets a point: the buckets before the first Good sample and after now get a Bad point without a value. Boolean and String tags keep `mean`, as `twa` refuses them. One request per pen. An analog tag's buckets without samples lie on the straight line between the samples around them (see **Fill per Deadband Style**).
 
 **Other aggregates (`BucketFill`)**: every aggregate except Count gives every bucket a point. Ignition fills a bucket without a point with a neighbouring value marked Good, so a Bad stretch, the time before the first sample and the empty buckets of a tag stored on change read a value that was never there (Good 7 at 10:00:05 and 8 at 10:00:45, LastValue in 10 s buckets, read `7, 8, 8, 8, 8, 8` instead of `7, 7, 7, 7, 8, 8`).
 - Good samples in the bucket: Factry's aggregate over those samples, grouped by status with only the Good series kept. Several Good statuses in one bucket (`Good`, `GoodLocalOverride`; only data from other collectors has them) give one point: the smallest minimum, the largest maximum, the summed sum, the latest LastValue. SimpleAverage, Range, Variance and StdDev cannot be combined from per-status values, so such a bucket is marked Uncertain.
-- No samples, and the status held from before is Good: the value held, as Ignition's own aggregates take the value at the block start. Range is 0 there; Sum, Variance and StdDev have no value (Bad).
+- No samples, and the status held from before is Good: the value held, as Ignition's own aggregates take the value at the block start. Range is 0 there; Sum, Variance and StdDev have no value (Bad). For an analog tag see **Fill per Deadband Style** below.
 - Otherwise (only Bad or Uncertain samples, a status held that is not Good, before the first sample, and from now on): a Bad point without a value, not NaN, which the Power Chart's strict JSON refuses.
 - Requests per pen: Factry's `last` per status says which statuses each bucket holds and the value held after it, plus the aggregate per status (two for MinMax, none for LastValue), so 2 or 3 instead of 1. The last sample before a bucket is read when the range starts with empty buckets, after a bucket holding several statuses when an empty bucket follows, and for LastValue in a bucket with several Good statuses: at most 10 such reads per pen. Past that such an empty bucket is Bad.
 
 - Time window → Go duration conversion (e.g., `TimeWindow(2h30m)` → `"2h30m0s"`)
+
+**Fill per Deadband Style**: Ignition's own historians fill a bucket without samples per the tag's History Deadband Style (`QueryUtils.ColumnMapping.getFillMode`): an analog tag on the straight line between its samples, a discrete one held. Holding every tag drew analog pens as a staircase that lags the SQL historian's line. Each pen gets one fill mode (`FactryQueryEngine.fillMode`, `FactryRecord.derivedFill`):
+- The query's own fill mode, unless it is `DERIVED` (which the charts and `queryTagHistory` send). Only `LINEAR` changes what the module returns.
+- String and Boolean tags hold. Else Discrete holds; Analog, `Analog_Deadband` and `Analog_Compressed` are linear; Auto or unknown is linear only for a Float type. A line is drawn only for a tag known to be analog.
+- The style and type come from the metadata Ignition sends this gateway, when the measurement is the one this collector writes the tag to, else from the measurement settings `ignitionDeadbandStyle` and `ignitionDataType`. `getProcessorProperties` tells Ignition the style too, for the aggregates it computes itself.
+- Linear gives each empty bucket one value for every function, on the line from the last sample before its run of empty buckets to the first sample after it: at the bucket end (or now, or the range end), stamped at the bucket start, as Ignition does for an empty analog block; Average takes the line at the middle of the part averaged. Sum, Range, Variance, StdDev and Count are never interpolated. Both samples must be Good; toward now nothing is extrapolated.
+- Requests per analog pen, on top of the above: with up to 4 runs of empty buckets two one-sample reads per run; with more, one raw read of the span (limit 10,000 per status), else one-sample reads for at most 10 runs, the rest hold; plus the first sample after a past range. Average also asks `last` per status, to know which buckets are empty. A failed read only costs the line (logged once at DEBUG).
 
 **`doBrowse(browseContext, publisher)`**:
 - Root level: publishes two category folders — "Measurements" and "Assets"

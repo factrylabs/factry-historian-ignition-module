@@ -513,6 +513,31 @@ public class MeasurementCache {
     }
 
     /**
+     * The tag property {@code property} of the tag {@code tagPath} that reads {@code m}: from the
+     * metadata Ignition sent this gateway when {@code m} is the measurement this collector writes
+     * that tag to, else from the measurement setting {@code setting}. Null when neither has it.
+     * Another collector's measurement with the same name may be another gateway's tag, configured
+     * differently.
+     */
+    String tagProperty(String tagPath, Measurement m, String collectorUUID, String property, String setting) {
+        Map<String, String> metadata = tagMetadata.get(tagPath);
+        if (metadata != null && metadata.get(property) != null) {
+            Measurement own = getMeasurementByName(tagPath);
+            if (own != null && own.getUuid().equals(m.getUuid()) && collectorUUID != null
+                    && collectorUUID.equalsIgnoreCase(own.getCollectorUUID())) {
+                return metadata.get(property);
+            }
+        }
+        return stringSetting(m, setting);
+    }
+
+    /** A string setting of a measurement, or null when there is none. */
+    static String stringSetting(Measurement m, String name) {
+        Value v = m.getSettings().getFieldsMap().get(name);
+        return v != null && v.getKindCase() == Value.KindCase.STRING_VALUE ? v.getStringValue() : null;
+    }
+
+    /**
      * The Deadband Style to store for a tag: the concrete mode, as the SQL historian stores it
      * (InterpolationMode.getConcreteMode), so that another gateway, which may not know the tag's
      * data type, still holds an integer tag with Auto. Auto stays Auto when the type is unknown.
