@@ -533,7 +533,9 @@ public class MeasurementCache {
          * Active measurement to write to. If not, Factry adds a Discovered duplicate, which also
          * tells later lookups and refreshes, after a restart too, that the module has tried.
          */
-        OTHER_COLLECTOR
+        OTHER_COLLECTOR,
+        /** Stub: not given yet. */
+        PAUSED
     }
 
     /**
