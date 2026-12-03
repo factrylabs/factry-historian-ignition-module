@@ -159,6 +159,17 @@ class TlsConnectionTest {
         assertEquals(Status.Code.UNAVAILABLE, check.getCode());
     }
 
+    /** The two-argument check knows no host, so it must never pass a certificate. */
+    @Test
+    void checkWithoutAHostIsRefused() throws Exception {
+        FactryOrSystemTrustManager tm = new FactryOrSystemTrustManager(TestTls.ca());
+        java.security.cert.X509Certificate[] chain = {(java.security.cert.X509Certificate)
+                java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(
+                        TlsConnectionTest.class.getClassLoader().getResourceAsStream("tls/test-factry-builtin.crt"))};
+
+        assertThrows(java.security.cert.CertificateException.class, () -> tm.checkServerTrusted(chain, "ECDHE_ECDSA"));
+    }
+
     private void assertConnects(FactryHistoryProvider provider) {
         provider.checkConnection();
         assertEquals(ProfileStatus.RUNNING, provider.statusOnceStarted());

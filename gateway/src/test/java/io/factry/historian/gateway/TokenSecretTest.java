@@ -294,6 +294,7 @@ class TokenSecretTest {
         JsonObject config = new JsonObject();
         config.add(key, tokenValue);
         config.addProperty("delimiter", "/");
+        config.addProperty("plainText", true);
         return new FactryHistorianExtensionPoint().decode(config);
     }
 

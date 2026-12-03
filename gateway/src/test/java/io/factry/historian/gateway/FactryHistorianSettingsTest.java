@@ -108,6 +108,45 @@ class FactryHistorianSettingsTest {
         assertDoesNotThrow(s::validate);
     }
 
+    // --- TLS ---
+
+    /** Plain Text on means plain text only without the claim, Skip TLS Verification or a Custom CA. */
+    @Test
+    void tlsIsUsedUnlessPlainTextIsOnAndNothingElseNeedsIt() throws Exception {
+        assertTrue(tls(false, false, false, null));
+        assertFalse(tls(true, false, false, null));
+        assertTrue(tls(true, true, false, null));
+        assertTrue(tls(true, false, true, null));
+        assertTrue(tls(true, false, false, TestTls.caPem()));
+        assertFalse(tls(true, false, false, "  "));
+    }
+
+    private static boolean tls(boolean plainText, boolean claim, boolean skip, String customCa) {
+        FactryHistorianSettings s = new FactryHistorianSettings();
+        s.setPlainText(plainText);
+        s.setSkipTlsVerification(skip);
+        s.setCustomCaCert(customCa);
+        s.applyTokenDefaults(claimJwt(claim));
+        return s.usesTls();
+    }
+
+    @Test
+    void theTokensCertificateClaimIsRead() {
+        FactryHistorianSettings s = new FactryHistorianSettings();
+        s.applyTokenDefaults(claimJwt(true));
+        assertTrue(s.usesFactryCertificate());
+        FactryHistorianSettings without = new FactryHistorianSettings();
+        without.applyTokenDefaults(claimJwt(false));
+        assertFalse(without.usesFactryCertificate());
+    }
+
+    private static String claimJwt(boolean claim) {
+        java.util.Base64.Encoder enc = java.util.Base64.getUrlEncoder().withoutPadding();
+        String payload = "{\"uuid\":\"u\",\"name\":\"n\",\"aud\":\"http://localhost\",\"grpc-port\":\"8001\","
+                + "\"use-self-signed-certificate\":" + claim + "}";
+        return "e30." + enc.encodeToString(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8)) + ".sig";
+    }
+
     // --- token ---
 
     @Test

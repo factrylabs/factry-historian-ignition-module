@@ -77,6 +77,7 @@ class TokenWhitespaceTest {
         JsonObject config = new JsonObject();
         config.addProperty("token", pastedToken);
         config.addProperty("delimiter", "/");
+        config.addProperty("plainText", true);
         return new FactryHistorianExtensionPoint().decode(config);
     }
 

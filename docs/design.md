@@ -136,7 +136,9 @@ The single point of contact with Factry. Wraps a gRPC `ManagedChannel` and expos
 | `testConnection()` | `GetMeasurements` (lightweight) | Connection health check |
 
 **Key design points:**
-- **TLS modes**: plain text, TLS with bundled CA cert, TLS with insecure trust (skip verification), fallback to system trust store
+- **TLS**: on unless **Plain Text (No TLS)** is on; also with it on when the token's `use-self-signed-certificate` claim is true, as Factry's own collectors do, or with Skip TLS Verification or a Custom CA. Plain text logs a WARN that the token is sent unencrypted. The checkbox is "Plain Text", off by default, because Ignition's create form shows no defaults. An older profile's "Use TLS" off becomes Plain Text on when it loads
+- **Certificate check**, in order: Skip TLS Verification (none); a Custom CA (system CAs plus that CA, against the host); with the token's claim, `FactryOrSystemTrustManager` (system CAs against the host, or Factry's root CA, bundled as `factry-historian-ca.crt`, with the name `historian.factry.local`); otherwise the system CAs against the host. The real host is sent as SNI and `:authority`
+- **Factry's built-in certificate**: its private key is in every copy of Factry, so the check proves "a Factry with the built-in certificate", not "your Factry": anyone who can redirect the traffic can present it and get the token. For real verification give Factry (or a proxy in front of it) its own certificate and paste its CA
 - **Token stays out of the log**: Netty's frame logger `io.grpc.netty.shaded.io.grpc.netty.NettyClientHandler` writes every header at DEBUG, the token included. The client gives it its own INFO level before every call, so DEBUG on `io.grpc`, root or any level between does not reach it, also after a logback reload. That is why the Logs page shows INFO on this logger. Never set that exact logger to DEBUG on a production gateway.
 - **Connection tracking**: `connected` flag set to `false` on `createPoints()` failure, checked by `StorageEngine.isEngineUnavailable()` so S&F can buffer without hitting the network
 - **Write deadline**: 3-second timeout on writes (configurable via `ModuleProperties`)
@@ -178,7 +180,7 @@ A Java `record` that defines the **Gateway UI form** for creating/editing a hist
 | Field | Category | Type | Default |
 |-------|----------|------|---------|
 | `collectorToken` | Connection | secret (Embedded or Referenced) | *(none)* |
-| `useTls` | Connection | checkbox | `true` |
+| `plainText` | Connection | checkbox | `false` |
 | `skipTlsVerification` | Connection | checkbox | `false` |
 | `batchSize` | Advanced | number | `100` |
 | `batchIntervalMs` | Advanced | number | `5000` |
@@ -201,7 +203,8 @@ Ignition fires no change for a save without changes, so a Referenced token is re
 
 Internal settings object implementing `HistorianSettings`. Holds all configuration plus derived fields:
 
-- `applyTokenDefaults(token)`: cleans the token with `JwtTokenParser.normalize()`, parses the JWT to extract `grpcHost`, `grpcPort`, `collectorUUID`, and returns the cleaned token, which the provider gives to the gRPC client
+- `applyTokenDefaults(token)`: cleans the token with `JwtTokenParser.normalize()`, parses the JWT to extract `grpcHost`, `grpcPort`, `collectorUUID`, and returns the cleaned token, which the provider gives to the gRPC client. It also reads the token's `use-self-signed-certificate` claim and decides whether the client uses TLS (`usesTls()`)
+- A stored `useTls` ("Use TLS" of older profiles) becomes `plainText` when the profile is decoded: `false` turns Plain Text on, which still means TLS against a Factry whose token claims its built-in certificate. A stored `plainText` wins
 - `validate()` — checks that collector ID, host, port (1-65535), batch size (>0), batch interval (>0) are valid
 
 This is what the engines and gRPC client receive. The separation from `FactryHistorianConfig` allows internal fields (like parsed JWT claims) that aren't shown in the UI.

@@ -91,9 +91,10 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
                 tokenUnreadable == null ? settings.getGrpcPort() : 1,
                 settings.getCollectorUUID(),
                 token,
-                settings.isUseTls(),
+                settings.usesTls(),
                 settings.isSkipTlsVerification(),
-                settings.getCustomCaCert()
+                settings.getCustomCaCert(),
+                settings.usesFactryCertificate()
         );
         this.measurementCache = new MeasurementCache();
 
@@ -269,7 +270,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
             } catch (TokenUnreadableException e) {
                 tokenUnreadable = e.getMessage();
                 // Not the previous Factry with the previous token while the status says Errored.
-                grpcClient.reconfigure(NO_TOKEN_HOST, 1, newSettings.getCollectorUUID(), "", false, false, null);
+                grpcClient.reconfigure(NO_TOKEN_HOST, 1, newSettings.getCollectorUUID(), "", true, false, null, false);
                 activeToken = "";
                 queryEngine.updateSettings(newSettings);
                 storageEngine.updateSettings(newSettings);
@@ -308,9 +309,10 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
                 newSettings.getGrpcPort(),
                 newSettings.getCollectorUUID(),
                 token,
-                newSettings.isUseTls(),
+                newSettings.usesTls(),
                 newSettings.isSkipTlsVerification(),
-                newSettings.getCustomCaCert()
+                newSettings.getCustomCaCert(),
+                newSettings.usesFactryCertificate()
         );
         this.activeToken = token;
         this.tokenUnreadable = null;

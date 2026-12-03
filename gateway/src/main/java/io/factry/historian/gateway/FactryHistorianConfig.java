@@ -20,18 +20,24 @@ public record FactryHistorianConfig(
                 + "collector ID) are extracted from it.")
         SecretConfig collectorToken,
 
+        // Off by default, as every checkbox here: Ignition's create form shows no defaults
+        // (FactryHistorianExtensionPoint.defaultSettings), so a box that defaults to on would look off.
         @FormCategory("Connection")
-        @Label("Use TLS")
+        @Label("Plain Text (No TLS)")
         @FormField(FormFieldType.CHECKBOX)
         @DefaultValue("false")
-        @Description("Use TLS for the gRPC connection. Leave unchecked for plaintext connections (e.g. local test servers).")
-        boolean useTls,
+        @Description("Connect without TLS. Only for a Factry Historian with its gRPC TLS turned off "
+                + "(USE_SELF_SIGNED_CERTIFICATE=false) and nothing in between that ends TLS: the collector token is "
+                + "then sent unencrypted. The module uses TLS whatever this says when the token says Factry serves "
+                + "its built-in certificate, or when Skip TLS Verification or a Custom CA Certificate is set.")
+        boolean plainText,
 
         @FormCategory("Connection")
         @Label("Skip TLS Verification")
         @FormField(FormFieldType.CHECKBOX)
         @DefaultValue("false")
-        @Description("Disable TLS certificate verification. Use only for testing with self-signed certificates.")
+        @Description("Encrypt the connection without checking Factry's certificate. Anyone who can redirect the "
+                + "connection then gets the collector token. Use only for testing.")
         boolean skipTlsVerification,
 
         @FormCategory("Connection")
@@ -39,11 +45,11 @@ public record FactryHistorianConfig(
         @FormField(FormFieldType.TEXTAREA)
         @DefaultValue("")
         @NonSecret
-        @Description("Optional. Paste one or more PEM-encoded CA certificates (or a self-signed server certificate) "
-                + "to trust in addition to the system and bundled Factry CAs. Use this for a Historian fronted by an "
-                + "internal/enterprise CA or a self-signed certificate, instead of disabling verification. "
-                + "Applies only when TLS is on and 'Skip TLS Verification' is off. The certificate's host name must "
-                + "still match the configured host.")
+        @Description("Optional. Not needed for Factry's built-in certificate, which the module checks against "
+                + "Factry's own CA. When Factry Historian, or a proxy in front of it, has a certificate of its own from "
+                + "an internal CA or a self-signed one, paste that CA (or the self-signed certificate) in PEM here. The "
+                + "module then trusts it besides the system CAs, and the certificate must name the host the gateway "
+                + "connects to. Ignored when 'Skip TLS Verification' is on.")
         String customCaCert,
 
         @FormCategory("Advanced")
@@ -66,7 +72,7 @@ public record FactryHistorianConfig(
     public FactryHistorianSettings toSettings() {
         FactryHistorianSettings settings = new FactryHistorianSettings();
         settings.setCollectorToken(collectorToken);
-        settings.setUseTls(useTls);
+        settings.setPlainText(plainText);
         settings.setSkipTlsVerification(skipTlsVerification);
         settings.setCustomCaCert(customCaCert);
         settings.setDebugLogging(debugLogging);
@@ -77,7 +83,7 @@ public record FactryHistorianConfig(
     public static FactryHistorianConfig fromSettings(FactryHistorianSettings settings) {
         return new FactryHistorianConfig(
                 settings.getCollectorToken(),
-                settings.isUseTls(),
+                settings.isPlainText(),
                 settings.isSkipTlsVerification(),
                 settings.getCustomCaCert(),
                 settings.isDebugLogging(),

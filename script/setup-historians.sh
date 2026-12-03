@@ -51,8 +51,7 @@ create_historian() {
     "grpcPort": 8001,
     "skipTlsVerification": true,
     "storeAndForwardEngine": "${sf_engine}",
-    "token": "${TOKEN}",
-    "useTls": true
+    "token": "${TOKEN}"
   }
 }
 EOF

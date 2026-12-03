@@ -5,6 +5,7 @@ import com.inductiveautomation.historian.gateway.api.HistorianExtensionPoint;
 import com.inductiveautomation.historian.gateway.api.HistorianProvider;
 import com.inductiveautomation.historian.gateway.api.config.HistorianSettings;
 import com.inductiveautomation.ignition.gateway.config.DecodedResource;
+import com.inductiveautomation.ignition.gateway.config.DecodingException;
 import com.inductiveautomation.ignition.common.gson.JsonElement;
 import com.inductiveautomation.ignition.gateway.config.ExtensionPointConfig;
 import com.inductiveautomation.ignition.gateway.config.ValidationErrors;
@@ -65,6 +66,16 @@ public class FactryHistorianExtensionPoint extends HistorianExtensionPoint<Factr
 
     void setGatewayContext(GatewayContext context) {
         this.context = context;
+    }
+
+    /** Moves an older profile's "Use TLS"; see {@link FactryHistorianSettings#moveLegacyConnectionSettings()}. */
+    @Override
+    public FactryHistorianSettings decode(JsonElement json) throws DecodingException {
+        FactryHistorianSettings settings = super.decode(json);
+        if (settings != null) {
+            settings.moveLegacyConnectionSettings();
+        }
+        return settings;
     }
 
     /**
@@ -134,7 +145,6 @@ public class FactryHistorianExtensionPoint extends HistorianExtensionPoint<Factr
         // form will be broken with message: Extension Point Form Not Found
         // FactryHistorianSettings defaults = new FactryHistorianSettings();
         // defaults.setToken("");
-        // defaults.setUseTls(true);
         // defaults.setSkipTlsVerification(false);
         // defaults.setDebugLogging(false);
         // defaults.setDelimiter("/");
