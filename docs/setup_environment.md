@@ -171,10 +171,9 @@ Key settings in `config.json`:
 | `grpcHost` | `historian` | Docker service name |
 | `grpcPort` | `8001` | gRPC port |
 | `token` | (from Factry) | The collector token |
-| `useTls` | `true` | |
 | `skipTlsVerification` | `true` | For dev environment |
 
-> **Note:** The module reads `grpcHost` and `grpcPort` from the JWT token's `aud` claim by default. If the token contains `http://historian`, it will use `historian:8001`. The config file values serve as fallback.
+> **Note:** The module reads `grpcHost` and `grpcPort` from the JWT token's `aud` claim by default. If the token contains `http://historian`, it will use `historian:8001`. The config file values serve as fallback. The connection uses TLS unless Plain Text (No TLS) (`plainText`) is on, which is only for a Historian whose gRPC TLS is turned off.
 
 After updating the config, restart Ignition:
 ```bash
