@@ -11,6 +11,7 @@ import com.inductiveautomation.ignition.common.resourcecollection.ResourceBuilde
 import com.inductiveautomation.ignition.gateway.model.GatewayContext;
 import com.inductiveautomation.ignition.gateway.model.ProfileStatus;
 import com.inductiveautomation.ignition.gateway.storeforward.StorageKey;
+import com.inductiveautomation.ignition.gateway.storeforward.StoreAndForwardManager;
 import com.inductiveautomation.ignition.gateway.storeforward.engine.EngineInformation;
 import com.inductiveautomation.ignition.gateway.storeforward.quarantine.QuarantineInterface;
 import com.inductiveautomation.ignition.gateway.storeforward.quarantine.QuarantinedDataInfo;
@@ -45,10 +46,9 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     private ScheduledExecutorService scheduledExecutor;
     private volatile String sfEngineName;
 
-    /** Cached status to avoid hitting gRPC on every gateway UI poll. */
-    private volatile ProfileStatus cachedStatus = ProfileStatus.UNKNOWN;
-    private volatile long statusCheckedAt = 0;
-    private static final long STATUS_CACHE_MS = ModuleProperties.getStatusCacheMs();
+    /** The profile status, from the connection check (on the scheduler) and the writes. */
+    private final WriteHealth writeHealth;
+    private static final long STATUS_CHECK_MS = ModuleProperties.getStatusCacheMs();
 
     public FactryHistoryProvider(GatewayContext context, String historianName, FactryHistorianSettings settings) {
         super(context, historianName);
@@ -57,6 +57,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         settings.applyTokenDefaults(settings.getToken());
         settings.validate();
         this.metrics = new HistorianMetrics();
+        this.writeHealth = new WriteHealth(historianName);
 
         this.grpcClient = new FactryGrpcClient(
                 settings.getGrpcHost(),
@@ -70,7 +71,8 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         this.measurementCache = new MeasurementCache();
 
         this.queryEngine = new FactryQueryEngine(context, historianName, settings, grpcClient, measurementCache, metrics);
-        this.storageEngine = new FactryStorageEngine(context, historianName, settings, grpcClient, measurementCache, metrics);
+        this.storageEngine = new FactryStorageEngine(context, historianName, settings, grpcClient, measurementCache, metrics,
+                writeHealth);
 
         logger.info("Factry Historian created: name={}, grpcTarget={}:{}, collectorUUID={}",
                 historianName, settings.getGrpcHost(), settings.getGrpcPort(), settings.getCollectorUUID());
@@ -177,6 +179,11 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         scheduledExecutor.scheduleWithFixedDelay(
                 this::sendHealthUpdate, 0, 30, TimeUnit.SECONDS);
 
+        // Check the connection and pause or resume the S&F sink on a schedule. getStatus() is
+        // only called when someone opens the gateway UI, so it cannot be what resumes forwarding.
+        scheduledExecutor.scheduleWithFixedDelay(
+                this::checkConnection, STATUS_CHECK_MS, STATUS_CHECK_MS, TimeUnit.MILLISECONDS);
+
         // Prime the status cache now that the connection has just been exercised
         // (registerCollector + cache refresh above), so the gateway UI shows the
         // real status on its first poll instead of waiting for the cache to expire.
@@ -225,6 +232,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     @Override
     public boolean handleNameChange(String newName) {
         logger.info("Historian name changed: {} -> {}", historianName, newName);
+        writeHealth.rename(newName);
         // Measurement names in Factry don't contain the historian profile name,
         // so no data migration is needed.
         // The framework updates the historianName field in AbstractHistorian.
@@ -250,6 +258,8 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
                     newSettings.getCustomCaCert()
             );
 
+            // Judge writes afresh with the new settings; before the refresh, which can throw.
+            writeHealth.clearWrites();
             // Refresh measurement cache from the new endpoint
             measurementCache.refresh(grpcClient);
 
@@ -258,48 +268,46 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
             storageEngine.updateSettings(newSettings);
             this.settings = newSettings;
 
-            // Re-test against the new endpoint and refresh the cached status so the
-            // gateway UI reflects the change on its next poll, not up to STATUS_CACHE_MS later.
+            // Re-test against the new endpoint so the gateway UI reflects the change on its
+            // next poll, not up to STATUS_CHECK_MS later.
             refreshConnectionStatus();
 
             logger.info("Settings change applied successfully");
             return true;
         } catch (Exception e) {
             logger.error("Failed to apply settings change", e);
-            // Reflect the failure immediately rather than serving a stale cached status.
-            cachedStatus = ProfileStatus.ERRORED;
-            statusCheckedAt = System.currentTimeMillis();
+            // Reflect the failure immediately rather than waiting for the next check.
+            writeHealth.connectionChecked(false);
             return false;
         }
     }
 
     @Override
     public ProfileStatus getStatus() {
-        if (!started) {
-            return ProfileStatus.UNKNOWN;
-        }
+        return started ? writeHealth.status() : ProfileStatus.UNKNOWN;
+    }
 
-        long now = System.currentTimeMillis();
-        if (now - statusCheckedAt < STATUS_CACHE_MS) {
-            return cachedStatus;
+    private void checkConnection() {
+        try {
+            refreshConnectionStatus();
+        } catch (Exception e) {
+            // An exception would cancel the scheduled task, and forwarding would never resume.
+            logger.warn("Connection check failed: " + e.getMessage());
         }
-
-        return refreshConnectionStatus();
     }
 
     /**
-     * Actively test the Factry connection, update the cached status and its
-     * timestamp, and toggle the S&F sink to match the connection state.
+     * Actively test the Factry connection, record it for the status, and toggle the S&F
+     * sink to match the connection state.
      * <p>
-     * Called lazily from {@link #getStatus()} when the cache expires, and
-     * eagerly right after startup and settings changes so the gateway UI
-     * reflects the new state on its very next poll instead of waiting out the
-     * {@link #STATUS_CACHE_MS} window (or showing a stale value for up to that long).
+     * Runs every {@link #STATUS_CHECK_MS} on the scheduler, and right after startup and
+     * settings changes so the gateway UI reflects the new state on its next poll. Synchronized:
+     * the scheduled check and a settings change must not interleave, or a test of the old
+     * endpoint could overwrite the new status and sink state.
      */
-    private ProfileStatus refreshConnectionStatus() {
-        statusCheckedAt = System.currentTimeMillis();
+    private synchronized void refreshConnectionStatus() {
         boolean connected = grpcClient.testConnection();
-        cachedStatus = connected ? ProfileStatus.RUNNING : ProfileStatus.ERRORED;
+        writeHealth.connectionChecked(connected);
 
         // Toggle S&F sink: when Factry is down, stop accepting so points stay in pending.
         // When Factry is back, re-initialize so forwarding resumes.
@@ -326,8 +334,6 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
                 }
             }
         }
-
-        return cachedStatus;
     }
 
     /**
@@ -375,19 +381,20 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     }
 
     private void retryQuarantinedData(String engineName) {
+        retryQuarantinedData(context.getStoreAndForwardManager(), grpcClient.isConnected(), writeHealth, engineName);
+    }
+
+    static void retryQuarantinedData(StoreAndForwardManager storeAndForwardManager, boolean connected,
+                                     WriteHealth writeHealth, String engineName) {
         try {
-            // Test connection and re-enable forwarding if the server is back
-            if (!grpcClient.isConnected()) {
-                if (grpcClient.testConnection()) {
-                    logger.info("Factry server is reachable again, re-enabling S&F forwarding");
-                } else {
-                    logger.debug("Factry server still unreachable, S&F will keep buffering");
-                    return;
-                }
+            // checkConnection() re-enables forwarding once Factry is back; until then a retry
+            // would only fail again.
+            if (!connected) {
+                logger.debug("Factry server unreachable, not retrying quarantined data yet");
+                return;
             }
 
-            Optional<QuarantineInterface<?>> qi =
-                    context.getStoreAndForwardManager().getQuarantineInterface(engineName);
+            Optional<QuarantineInterface<?>> qi = storeAndForwardManager.getQuarantineInterface(engineName);
             if (qi.isPresent()) {
                 int count = qi.get().getQuarantinedCount();
                 if (count > 0) {
@@ -395,8 +402,13 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
                             .map(QuarantinedDataInfo::id)
                             .collect(Collectors.toList());
                     qi.get().retryQuarantined(ids);
-                    logger.info("Retrying {} quarantined data entries for S&F engine '{}'",
-                            ids.size(), engineName);
+                    // Every 30 s while Factry does not store writes: WriteHealth logs that story.
+                    String line = "Retrying {} quarantined data entries for S&F engine '{}'";
+                    if (writeHealth.writesFailing()) {
+                        logger.debug(line, ids.size(), engineName);
+                    } else {
+                        logger.info(line, ids.size(), engineName);
+                    }
                 }
             }
         } catch (Exception e) {
@@ -405,9 +417,18 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     }
 
     private void sendHealthUpdate() {
+        sendHealthUpdate(grpcClient, writeHealth);
+    }
+
+    /**
+     * Tell Factry how collecting goes, in its own words so its collector list colours it:
+     * Collecting (green), or Unstable (orange) while Factry does not store our writes. Factry already
+     * sees an outage or a refused token, since this update cannot arrive then.
+     */
+    static void sendHealthUpdate(FactryGrpcClient grpcClient, WriteHealth writeHealth) {
         try {
             var update = io.factry.historian.proto.HealthUpdate.newBuilder()
-                    .setHealth("Collecting")
+                    .setHealth(writeHealth.health())
                     .setTimestamp(com.google.protobuf.util.Timestamps.fromMillis(System.currentTimeMillis()))
                     .build();
             var updates = io.factry.historian.proto.HealthUpdates.newBuilder()
