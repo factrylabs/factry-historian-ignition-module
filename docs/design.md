@@ -396,7 +396,15 @@ With Factry as a History Splitter's primary, an Errored status also sends the sp
 
 **`handleSettingsChange()`** — reconfigures gRPC client, refreshes cache, updates engines. No restart needed.
 
-**`handleNameChange()`** — returns `true` (no-op). Measurement names in Factry don't include the historian profile name.
+Ignition 8.3.3 to 8.3.6 call it on every save, also a rename-only save, so a save that changes nothing (the form compared as `FactryHistorianConfig`, the token's values, and what the gRPC client was set up with) changes nothing and returns `true`.
+
+A cache refresh that fails (Factry down) is only a WARN while the Factry host, port and collector stay the same; the scheduled sync retries it. For another Factry or collector it returns `false`, so Ignition restarts the profile with an empty cache.
+
+**`handleNameChange()`** — applies settings changed in the same save (Ignition 8.3.8 and newer call only this on a rename), and otherwise returns `true`: the running instance keeps forwarding from the store and forward engine named after the old name. Factry needs nothing, as measurement names don't include the profile name.
+
+From the profile's next start it buffers in an engine with the new name, and data left in the old engine is not forwarded. So a rename logs one WARN with the old engine's pending and quarantined counts (an INFO when it is empty; a rename in letter case only keeps the engine). Renaming the profile back forwards that data again.
+
+Ignition's own `SinkLifecycleEvent.sinkRenamed` would move the data, but only for a third-party engine, which Ignition does not start at boot and unloads when the profile stops, dropping tag data sent to it. The module keeps the ordinary engine. In historian 1.3.3 to 1.3.6, `histprov:<new name>` may not resolve until the profile restarts.
 
 **`retryQuarantinedData()`** — moves quarantined S&F records back to pending. Ignition never auto-retries quarantined data, but our failures are almost always transient connection issues.
 
