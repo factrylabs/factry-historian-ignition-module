@@ -24,14 +24,15 @@ public class FactryRecord implements HistoricalNode {
 
     /**
      * @param ignitionDataType the tag's Ignition data type, from the metadata or the measurement,
-     *                         or null; it only picks the fill
+     *                         or null; it picks the fill, and DateTime makes the values Dates
      * @param deadbandStyle    the tag's History Deadband Style (an InterpolationMode name), or null
      */
     public FactryRecord(String measurementUUID, QualifiedPath source, String factryDataType,
                         String ignitionDataType, String deadbandStyle, Instant createdTime) {
         this.nodeId = UUID.nameUUIDFromBytes(measurementUUID.getBytes());
         this.source = source;
-        this.dataType = toIgnitionDataType(factryDataType);
+        // Factry keeps a DateTime tag's values as epoch milliseconds in a number measurement.
+        this.dataType = "DateTime".equals(ignitionDataType) ? DataType.DateTime : toIgnitionDataType(factryDataType);
         this.createdTime = createdTime != null ? createdTime : Instant.EPOCH;
         this.ignitionDataType = ignitionDataType;
         this.deadbandStyle = parseStyle(deadbandStyle);
