@@ -104,6 +104,11 @@ public class FactryGrpcClient {
         }
     }
 
+    /** Stub: gzip is not used yet. */
+    static boolean isGzipRejected(StatusRuntimeException e) {
+        return false;
+    }
+
     /**
      * A fixed deadline that fits one point is too short for a full store and forward batch on a
      * slow link: the same batch would time out on every retry and the backlog would never
