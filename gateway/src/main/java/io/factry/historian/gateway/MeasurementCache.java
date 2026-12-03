@@ -109,6 +109,9 @@ public class MeasurementCache {
     /** Set once a refresh has listed Factry's measurements. */
     private volatile boolean loaded;
 
+    /** How many candidate names the case fallback has looked at; tests check it stays small. */
+    volatile long caseCandidatesExamined = 0;
+
     private final int pageSize = ModuleProperties.getMeasurementCachePageSize();
 
     /** Sleeps between the polls for a just-created measurement: about 3 s in all. */
