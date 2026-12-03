@@ -256,6 +256,7 @@ Loads tuning values from `factry-historian.properties` (bundled in the .modl). T
 | `grpc.shutdown.grace.seconds` | 3 | How long a settings save or shutdown waits for running calls before it cancels them |
 | `grpc.write.deadline.ms.per.point` | 1 | Added to `grpc.write.deadline.seconds` per point on `createPoints()`, and to the `createMeasurements()` timeout per measurement |
 | `grpc.write.deadline.max.seconds` | 30 | Ceiling on the `createPoints()` and `createMeasurements()` timeouts |
+| `grpc.write.gzip` | true | Send `createPoints()` gzip-compressed. If Factry has no gzip decompressor, the client resends the batch uncompressed and stops using gzip until the historian settings are saved |
 
 ---
 
