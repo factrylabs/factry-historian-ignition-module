@@ -258,6 +258,8 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
                     newSettings.isSkipTlsVerification(),
                     newSettings.getCustomCaCert()
             );
+            // Judge and log refusals of writes afresh; before the refresh, which can throw.
+            storageEngine.clearRefusals();
 
             // Judge writes afresh with the new settings; before the refresh, which can throw.
             writeHealth.clearWrites();
