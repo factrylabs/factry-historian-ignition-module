@@ -50,15 +50,20 @@ factry_api() {
 
 # ── Factry credentials ────────────────────────────────────────────
 echo "Factry Historian login required."
-read -p "  Username: " FACTRY_USER
-read -s -p "  Password: " FACTRY_PASS
+read -r -p "  Username: " FACTRY_USER
+read -r -s -p "  Password: " FACTRY_PASS
 echo ""
 
 # ── Login ─────────────────────────────────────────────────────────
-HTTP_CODE=$(curl -s -o /tmp/factry-login-resp.txt -w "%{http_code}" \
+# The body goes through stdin so the password never shows in the process list.
+HTTP_CODE=$(printf '%s\n%s' "$FACTRY_USER" "$FACTRY_PASS" | python3 -c "
+import json, sys
+user, password = sys.stdin.read().split('\n', 1)
+print(json.dumps({'Name': user, 'Password': password}))
+" | curl -s -o /tmp/factry-login-resp.txt -w "%{http_code}" \
     -c "$COOKIE_FILE" \
     -H "Content-Type: application/json" \
-    -d "{\"Name\":\"${FACTRY_USER}\",\"Password\":\"${FACTRY_PASS}\"}" \
+    -d @- \
     "${FACTRY_URL}/api/auth/local/login") || HTTP_CODE="000"
 
 if [ "$HTTP_CODE" != "200" ]; then
@@ -124,8 +129,16 @@ echo "  Using TSDB: $TSDB_UUID"
 # ── Create collector ──────────────────────────────────────────────
 # Without a default database Factry leaves new measurements Discovered and stores nothing.
 echo "Creating collector '$COLLECTOR_NAME'..."
-factry_api POST "/collectors" \
-    "{\"Name\":\"${COLLECTOR_NAME}\",\"Description\":\"Ignition historian module\",\"DefaultDatabaseUUID\":\"${TSDB_UUID}\",\"Status\":\"Active\"}"
+BODY=$(COLLECTOR_NAME="$COLLECTOR_NAME" TSDB_UUID="$TSDB_UUID" python3 -c "
+import json, os
+print(json.dumps({
+    'Name': os.environ['COLLECTOR_NAME'],
+    'Description': 'Ignition historian module',
+    'DefaultDatabaseUUID': os.environ['TSDB_UUID'],
+    'Status': 'Active',
+}))
+")
+factry_api POST "/collectors" "$BODY"
 COLLECTOR_UUID=$(python3 -c "
 import json, sys
 print(json.load(open(sys.argv[1])).get('UUID', ''))
