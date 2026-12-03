@@ -16,13 +16,16 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static io.factry.historian.gateway.PointWriterTest.point;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Every value type Ignition historizes reaches Factry in a form that reads back faithfully. Driven through the point writer against the fake
+ * Every value type Ignition historizes either reaches Factry in a form that reads back
+ * faithfully, or is stored as a Bad point when Factry cannot store it. Driven through the point writer against the fake
  * Factry client, which looks measurements up, creates them and takes points like Factry does.
  */
 class PointWriterValueTypesTest {
@@ -64,6 +67,23 @@ class PointWriterValueTypesTest {
         return writtenTo("new-" + measurementName).stream()
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("nothing written for " + measurementName));
+    }
+
+    /** Runs the action and returns what the writer logged meanwhile. */
+    private static String logOf(Runnable action) {
+        try (LogCapture capture = new LogCapture(PointWriter.class.getName(), null)) {
+            action.run();
+            return capture.text();
+        }
+    }
+
+    private static int count(String haystack, String needle) {
+        Matcher m = Pattern.compile(Pattern.quote(needle)).matcher(haystack);
+        int n = 0;
+        while (m.find()) {
+            n++;
+        }
+        return n;
     }
 
     /** Every value class DataPointFactory accepts; AtomicPoint is sealed, so nothing else can arrive. */
@@ -112,5 +132,60 @@ class PointWriterValueTypesTest {
                     .get(MeasurementCache.IGNITION_DATA_TYPE_SETTING).getStringValue(), name);
         }
         assertEquals(0, createdFor("default/Line/Speed").getSettings().getFieldsCount());
+    }
+
+    @Test
+    void nanAndInfinityAreStoredAsBadPointsWithoutAValue() {
+        String log = logOf(() -> {
+            store(point("Pump/Flow", Double.NaN, 1_000L), point("Pump/Speed", Float.POSITIVE_INFINITY, 1_000L));
+            store(point("Pump/Flow", Double.NaN, 2_000L));
+        });
+
+        for (String name : List.of("default/Pump/Flow", "default/Pump/Speed")) {
+            Point sent = writtenFor(name);
+            assertEquals("Bad", sent.getStatus(), name);
+            // Factry turns NaN into 0 and keeps an Uncertain status; no value at all keeps it honest.
+            assertFalse(sent.hasValue(), name);
+        }
+        assertEquals(1, count(log, "Tag 'default/Pump/Flow' has value NaN"),
+                "warn once per tag, not per point:\n" + log);
+    }
+
+    @Test
+    void nanInsideAnArrayIsStoredAsABadPointWithoutAValue() {
+        factry.add("default/Line/Temps", "temps-uuid");
+        cache.refresh(factry);
+
+        String log = logOf(() -> {
+            store(point("Line/Temps[0]", 1.0, 1_000L), point("Line/Temps[1]", Double.NaN, 1_000L));
+            store(point("Line/Temps[1]", Double.NaN, 1_500L));
+            store(point("Line/Temps[1]", 2.0, 2_000L));
+        });
+
+        List<Point> rows = writtenTo("temps-uuid");
+        Point nanRow = rows.stream().filter(p -> p.getTimestamp().getSeconds() == 1).findFirst().orElseThrow();
+        assertEquals("Bad", nanRow.getStatus());
+        // Factry stores an array with a NaN element as an empty array; send no value at all.
+        assertFalse(nanRow.hasValue());
+        Point nextRow = rows.stream().filter(p -> p.getTimestamp().getSeconds() == 2).findFirst().orElseThrow();
+        assertEquals("Good", nextRow.getStatus());
+        assertEquals(List.of(1.0, 2.0), nextRow.getValue().getListValue().getValuesList().stream()
+                .map(Value::getNumberValue).toList());
+        assertEquals(1, count(log, "Array tag 'default/Line/Temps' has element value NaN"),
+                "warn once per tag, not per point:\n" + log);
+    }
+
+    @Test
+    void longAbove2pow53IsSentAsTheNearestDoubleAndWarnedOncePerTag() {
+        long big = (1L << 53) + 1;
+        String log = logOf(() -> {
+            store(point("Counter/Total", big, 1_000L), point("Counter/Small", 42L, 1_000L));
+            store(point("Counter/Total", big, 2_000L));
+        });
+
+        assertEquals((double) (1L << 53), writtenFor("default/Counter/Total").getValue().getNumberValue());
+        assertEquals(1, count(log, "Tag 'default/Counter/Total' has value " + big),
+                "warn once per tag, not per point:\n" + log);
+        assertEquals(0, count(log, "default/Counter/Small"), log);
     }
 }
