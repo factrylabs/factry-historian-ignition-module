@@ -21,6 +21,11 @@ public final class JwtTokenParser {
     private JwtTokenParser() {
     }
 
+    /** Stub: the token is not cleaned yet. */
+    public static String normalize(String token) {
+        return token;
+    }
+
     /**
      * Decode the JWT payload section (second dot-separated segment).
      *

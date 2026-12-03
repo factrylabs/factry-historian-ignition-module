@@ -31,13 +31,32 @@ import java.util.concurrent.CopyOnWriteArrayList;
 final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements AutoCloseable {
 
     private final Map<String, Measurement> measurements = new ConcurrentHashMap<>();
+    /** The authorization header of every call, in order. */
+    final List<String> authorizations = new CopyOnWriteArrayList<>();
     private final Server server;
 
     FakeFactryServer() throws Exception {
         // Loopback only: forPort(0) binds the wildcard address, and macOS can hand out a port that
         // another process already holds on 127.0.0.1, so the client would talk to that process.
         server = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
-                .addService(this).build().start();
+                .addService(io.grpc.ServerInterceptors.intercept(this, recordAuthorization())).build().start();
+    }
+
+    private io.grpc.ServerInterceptor recordAuthorization() {
+        io.grpc.Metadata.Key<String> key =
+                io.grpc.Metadata.Key.of("authorization", io.grpc.Metadata.ASCII_STRING_MARSHALLER);
+        return new io.grpc.ServerInterceptor() {
+            @Override
+            public <Q, A> io.grpc.ServerCall.Listener<Q> interceptCall(io.grpc.ServerCall<Q, A> call,
+                    io.grpc.Metadata headers, io.grpc.ServerCallHandler<Q, A> next) {
+                authorizations.add(String.valueOf(headers.get(key)));
+                return next.startCall(call, headers);
+            }
+        };
+    }
+
+    int port() {
+        return server.getPort();
     }
 
     FactryGrpcClient client() {
