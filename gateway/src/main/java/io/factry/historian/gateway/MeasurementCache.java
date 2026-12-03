@@ -1,7 +1,9 @@
 package io.factry.historian.gateway;
 
 import com.google.protobuf.Struct;
+import com.google.protobuf.Timestamp;
 import com.google.protobuf.Value;
+import com.google.protobuf.util.Timestamps;
 import com.inductiveautomation.ignition.common.sqltags.history.InterpolationMode;
 import com.inductiveautomation.ignition.common.sqltags.model.types.DataType;
 import com.inductiveautomation.ignition.common.sqltags.model.types.DataTypeClass;
@@ -65,8 +67,8 @@ public class MeasurementCache {
     /** Asset UUID → list of properties belonging to that asset. */
     private volatile ConcurrentHashMap<String, List<AssetProperty>> assetProperties = new ConcurrentHashMap<>();
 
-    /** Measurement UUID → collector name, for grouping in the browse tree. */
-    private volatile ConcurrentHashMap<String, String> measurementToCollectorName = new ConcurrentHashMap<>();
+    /** Collector UUID → collector name, for grouping in the browse tree. */
+    private volatile ConcurrentHashMap<String, String> collectorNames = new ConcurrentHashMap<>();
 
     /**
      * Metadata properties cached from doStoreMetadata, applied when creating measurements.
@@ -95,14 +97,92 @@ public class MeasurementCache {
         this.pollBackoffMs = pollBackoffMs.clone();
     }
 
-    /** The scheduled update. */
-    public void sync(FactryGrpcClient grpcClient) {
-        refresh(grpcClient);
+    private final long fullRefreshMillis = ModuleProperties.getMeasurementCacheFullRefreshSeconds() * 1000;
+    /** When the last full refresh worked, by {@link #now}. */
+    private volatile long lastFullRefresh;
+    /**
+     * The newest updatedAt of this collector's measurements the cache has seen, by Factry's clock;
+     * null before it has seen one. {@link #sync} asks for the changes after it.
+     */
+    private volatile Timestamp ownChangesSince;
+
+    /**
+     * The scheduled update. Reloads everything when the last full refresh is
+     * {@code measurement.cache.full.refresh.seconds} old or none has worked yet. Otherwise it asks
+     * Factry only for this collector's measurements changed since the newest one the cache has
+     * seen (GetMeasurements with {@code since}, which also returns Paused and Deleted ones), so
+     * the write path still follows a measurement paused, resumed or deleted in Factry within one
+     * tick, without downloading every measurement of the organisation each time. Measurements of
+     * other collectors and assets change from the next full refresh.
+     */
+    public synchronized void sync(FactryGrpcClient grpcClient) {
+        if (!loaded || now.getAsLong() - lastFullRefresh >= fullRefreshMillis) {
+            refresh(grpcClient);
+            return;
+        }
+        String collectorUUID = grpcClient.getCollectorUUID();
+        MeasurementRequest.Builder request = MeasurementRequest.newBuilder().setCollectorUUID(collectorUUID);
+        Timestamp since = ownChangesSince;
+        if (since != null) {
+            request.setSince(since);
+        }
+        Measurements changes = grpcClient.getMeasurements(request.build());
+        for (Measurement m : changes.getMeasurementsList()) {
+            applyChange(m, collectorUUID);
+            since = later(since, m);
+        }
+        ownChangesSince = since;
+        if (changes.getMeasurementsCount() > 0) {
+            logger.debug("Measurement cache: applied {} changes of this collector's measurements",
+                    changes.getMeasurementsCount());
+        }
     }
 
-    public void refresh(FactryGrpcClient grpcClient) {
+    /** Put a changed measurement of this collector in the cache the way a full refresh would. */
+    private void applyChange(Measurement m, String collectorUUID) {
+        String uuid = m.getUuid();
+        // GetMeasurements keeps serving a measurement's settings from before MigrateSettings
+        // (Factry v8.3.1, checked live): the settings this module sent are the real ones, until a
+        // full refresh lists them (GetMeasurementsByFilter shows MigrateSettings at once).
+        SentSettings sent = settingsSent.get(uuid);
+        if (sent != null) {
+            m = m.toBuilder().setSettings(sent.settings()).build();
+        }
+        Measurement old = uuidToMeasurement.get(uuid);
+        if (old != null && !old.getName().equals(m.getName())) {
+            tagPathToUUID.remove(old.getName(), uuid);
+        }
+        inactiveByName.computeIfPresent(m.getName(), (name, cached) -> cached.getUuid().equals(uuid) ? null : cached);
+        if (isActive(m)) {
+            cacheMeasurement(m, collectorUUID);
+        } else {
+            uuidToMeasurement.remove(uuid);
+            tagPathToUUID.remove(m.getName(), uuid);
+            // A full refresh does not list Deleted measurements either: the write path creates
+            // the tag's measurement again.
+            if (!"deleted".equalsIgnoreCase(m.getStatus())) {
+                putInactive(inactiveByName, m, collectorUUID);
+            }
+        }
+    }
+
+    private static Timestamp later(Timestamp since, Measurement m) {
+        if (!m.hasUpdatedAt()) {
+            return since;
+        }
+        return since == null || Timestamps.compare(m.getUpdatedAt(), since) > 0 ? m.getUpdatedAt() : since;
+    }
+
+    /**
+     * Reload every measurement of the organisation, the collectors and the assets. Runs at
+     * startup, on a settings change and every {@code measurement.cache.full.refresh.seconds}
+     * from {@link #sync}.
+     */
+    public synchronized void refresh(FactryGrpcClient grpcClient) {
+        long refreshStarted = now.getAsLong();
         try {
             String ownCollectorUUID = grpcClient.getCollectorUUID();
+            Timestamp freshSince = null;
             // Fetch all measurements using pagination
             Map<String, Measurement> freshByName = new HashMap<>();
             Map<String, Measurement> freshMeasurements = new HashMap<>();
@@ -129,6 +209,9 @@ public class MeasurementCache {
                 }
 
                 for (Measurement m : response.getMeasurementsList()) {
+                    if (m.getCollectorUUID().equalsIgnoreCase(ownCollectorUUID)) {
+                        freshSince = later(freshSince, m);
+                    }
                     if (isActive(m)) {
                         putPreferringOwn(freshByName, m, ownCollectorUUID);
                         freshMeasurements.put(m.getUuid(), m);
@@ -151,11 +234,17 @@ public class MeasurementCache {
             uuidToMeasurement.putAll(freshMeasurements);
             tagPathToUUID = new ConcurrentHashMap<>(freshPaths);
             uuidToMeasurement = new ConcurrentHashMap<>(freshMeasurements);
+            // The listing shows MigrateSettings; a call made while it was read may not be in it
+            // yet, so its settings go over the listed copy.
+            settingsSent.entrySet().removeIf(e -> e.getValue().sentAt() < refreshStarted);
+            settingsSent.forEach(this::putSettings);
+            ownChangesSince = freshSince;
+            lastFullRefresh = now.getAsLong();
             loaded = true;
             logger.info("Measurement cache refreshed, {} active of {} total from Factry",
                     freshPaths.size(), serverTotal == Long.MAX_VALUE ? offset : serverTotal);
 
-            // Build measurement → collector name mapping
+            // Collector names, for the browse folders
             try {
                 var collectors = grpcClient.getCollectors();
                 Map<String, String> collectorUUIDToName = new HashMap<>();
@@ -163,18 +252,8 @@ public class MeasurementCache {
                     String collectorName = !c.getName().isEmpty() ? c.getName() : c.getUuid();
                     collectorUUIDToName.put(c.getUuid(), collectorName);
                 }
-
-                Map<String, String> freshCollectorMap = new HashMap<>();
-                for (Measurement m : freshMeasurements.values()) {
-                    String collectorUUID = m.getCollectorUUID();
-                    if (!collectorUUID.isEmpty()) {
-                        String collectorName = collectorUUIDToName.getOrDefault(collectorUUID, collectorUUID);
-                        freshCollectorMap.put(m.getUuid(), collectorName);
-                    }
-                }
-
-                measurementToCollectorName = new ConcurrentHashMap<>(freshCollectorMap);
-                logger.debug("Collector mapping refreshed: {} measurements mapped to collectors", freshCollectorMap.size());
+                collectorNames = new ConcurrentHashMap<>(collectorUUIDToName);
+                logger.debug("Collector mapping refreshed: {} collectors", collectorUUIDToName.size());
             } catch (Exception ce) {
                 logger.error("Failed to refresh collector mapping", ce);
             }
@@ -626,6 +705,22 @@ public class MeasurementCache {
         return "active".equalsIgnoreCase(m.getStatus());
     }
 
+    /** Settings this module sent with MigrateSettings, and when (by {@link #now}). */
+    private record SentSettings(Struct settings, long sentAt) {}
+
+    /**
+     * Per measurement UUID, the settings this module sent since the last full refresh listed it.
+     * GetMeasurements, which {@link #sync} reads, keeps serving the settings from before
+     * MigrateSettings (Factry v8.3.1, checked live), and a refresh whose listing was read before
+     * the call does not show them either.
+     */
+    private final ConcurrentHashMap<String, SentSettings> settingsSent = new ConcurrentHashMap<>();
+
+    /** Writes {@code sent}'s settings into the cached copy of {@code uuid}. */
+    private void putSettings(String uuid, SentSettings sent) {
+        uuidToMeasurement.computeIfPresent(uuid, (k, cur) -> cur.toBuilder().setSettings(sent.settings()).build());
+    }
+
     /**
      * The cached measurement the write path judges for {@code tagPath}: this collector's
      * Active one, else its Paused one, else another Active one, else one in another status
@@ -770,8 +865,16 @@ public class MeasurementCache {
         return uuidToAsset.values();
     }
 
+    /**
+     * The name of the collector of a cached measurement, its UUID when Factry did not list that
+     * collector, or null when the measurement has no collector.
+     */
     public String getCollectorName(String measurementUUID) {
-        return measurementToCollectorName.get(measurementUUID);
+        Measurement m = uuidToMeasurement.get(measurementUUID);
+        if (m == null || m.getCollectorUUID().isEmpty()) {
+            return null;
+        }
+        return collectorNames.getOrDefault(m.getCollectorUUID(), m.getCollectorUUID());
     }
 
     public List<AssetProperty> getPropertiesForAsset(String assetUUID) {
@@ -1017,10 +1120,13 @@ public class MeasurementCache {
                     }
                     return;
                 }
+                long sentAt = now.getAsLong();
                 for (String uuid : batch) {
-                    // Into the cached copy, so the same metadata again sends nothing.
-                    Struct settings = settingsByUuid.get(uuid);
-                    uuidToMeasurement.computeIfPresent(uuid, (k, cur) -> cur.toBuilder().setSettings(settings).build());
+                    // Into the cached copy, so the same metadata again sends nothing, and kept over
+                    // a sync or a refresh that was under way (settingsSent).
+                    SentSettings record = new SentSettings(settingsByUuid.get(uuid), sentAt);
+                    settingsSent.put(uuid, record);
+                    putSettings(uuid, record);
                     for (String path : pathsByUuid.get(uuid)) {
                         // Unless new metadata came in during the call.
                         if (derivedByUuid.get(uuid).equals(derivedSettings(tagMetadata.get(path)))) {
