@@ -93,6 +93,14 @@ class ReadErrorTest {
     }
 
     @Test
+    void aggregatedReadWithFactryUnreachableIsAnError() throws Exception {
+        startEngine(true);
+        failEveryQuery(Status.UNAVAILABLE);
+
+        assertReadFailed(average("a", "b"), "UNAVAILABLE");
+    }
+
+    @Test
     void factryUnreachableBeforeTheFirstLookupIsAnErrorNotNotFound() throws Exception {
         // Nothing cached yet: resolving the tags needs Factry, and that fails.
         startEngine(false);
@@ -281,5 +289,31 @@ class ReadErrorTest {
 
         assertNull(ds.error);
         assertEquals(0, ds.rows.size(), ds::toString);
+    }
+
+    @Test
+    void factryTimingOutStopsAfterTheFirstCall() throws Exception {
+        // A Factry that hangs answers every call with DEADLINE_EXCEEDED after the read deadline.
+        // Each call more would add a full deadline to the wait.
+        String[] tags = new String[10];
+        for (int i = 0; i < tags.length; i++) {
+            tags[i] = "p" + i;
+            factry.addMeasurement("default/p" + i, "number");
+        }
+        startEngine(true);
+        failEveryQuery(Status.DEADLINE_EXCEEDED);
+
+        assertReadFailed(WideHistoryQuery.wide(engine, START, START + FIVE_MINUTES, 5, AggregationMode.MinMax,
+                tags), "DEADLINE_EXCEEDED");
+        assertEquals(1, factry.queries.size(), "calls after Factry timed out");
+
+        factry.queries.clear();
+        assertReadFailed(WideHistoryQuery.wide(engine, START, START + FIVE_MINUTES, 5, AggregationMode.MinMax,
+                FillMode.DERIVED, tags), "DEADLINE_EXCEEDED");
+        assertEquals(1, factry.queries.size(), "calls after Factry timed out, one query per pen");
+
+        factry.queries.clear();
+        assertReadFailed(raw(tags), "DEADLINE_EXCEEDED");
+        assertEquals(1, factry.queries.size(), "raw calls after Factry timed out");
     }
 }
