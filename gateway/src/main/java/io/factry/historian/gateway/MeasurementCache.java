@@ -2,6 +2,9 @@ package io.factry.historian.gateway;
 
 import com.google.protobuf.Struct;
 import com.google.protobuf.Value;
+import com.inductiveautomation.ignition.common.sqltags.history.InterpolationMode;
+import com.inductiveautomation.ignition.common.sqltags.model.types.DataType;
+import com.inductiveautomation.ignition.common.sqltags.model.types.DataTypeClass;
 import io.factry.historian.proto.Asset;
 import io.factry.historian.proto.AssetProperties;
 import io.factry.historian.proto.AssetProperty;
@@ -28,6 +31,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -51,8 +55,12 @@ public class MeasurementCache {
     /** Measurement UUID → collector name, for grouping in the browse tree. */
     private volatile ConcurrentHashMap<String, String> measurementToCollectorName = new ConcurrentHashMap<>();
 
-    /** Metadata properties cached from doStoreMetadata, applied when creating measurements. */
-    private final ConcurrentHashMap<String, Map<String, String>> pendingMetadata = new ConcurrentHashMap<>();
+    /**
+     * Metadata properties cached from doStoreMetadata, applied when creating measurements.
+     * Creating a measurement does not remove them: Ignition sends them at start and on a change
+     * only, so a measurement created again later (deleted in Factry) would get none.
+     */
+    private final ConcurrentHashMap<String, Map<String, String>> tagMetadata = new ConcurrentHashMap<>();
 
     private final int pageSize = ModuleProperties.getMeasurementCachePageSize();
 
@@ -210,7 +218,7 @@ public class MeasurementCache {
             logger.debug("Creating measurement for '{}' with dataType={}", tagPath, dataType);
 
             CreateMeasurement createMeasurement = buildCreateMeasurement(
-                    tagPath, dataType, pendingMetadata.remove(tagPath));
+                    tagPath, dataType, tagMetadata.get(tagPath));
 
             CreateMeasurementsRequest request = CreateMeasurementsRequest.newBuilder()
                     .addMeasurements(createMeasurement)
@@ -325,7 +333,7 @@ public class MeasurementCache {
                 CreateMeasurementsRequest.Builder req = CreateMeasurementsRequest.newBuilder();
                 for (String path : toCreate) {
                     req.addMeasurements(buildCreateMeasurement(
-                            path, pathToDataType.get(path), pendingMetadata.remove(path)));
+                            path, pathToDataType.get(path), tagMetadata.get(path)));
                 }
                 grpcClient.createMeasurements(req.build());
                 logger.info("Batch-created {} measurements in one gRPC call", toCreate.size());
@@ -467,11 +475,112 @@ public class MeasurementCache {
         if (properties == null || properties.isEmpty()) {
             return;
         }
-        pendingMetadata.merge(tagPath, new HashMap<>(properties), (existing, incoming) -> {
-            existing.putAll(incoming);
-            return existing;
-        });
+        // Copy on write, so a create reading the map never sees it change.
+        tagMetadata.merge(tagPath, Collections.unmodifiableMap(new HashMap<>(properties)),
+                (existing, incoming) -> {
+                    Map<String, String> merged = new HashMap<>(existing);
+                    merged.putAll(incoming);
+                    return Collections.unmodifiableMap(merged);
+                });
         logger.debug("Cached metadata for '{}': {}", tagPath, properties);
+    }
+
+    /** Ignition tag property that holds the tag's data type (e.g. "Float8"). */
+    static final String IGNITION_DATA_TYPE = "dataType";
+
+    /**
+     * Measurement setting that keeps the tag's Ignition data type. Settings are used because the
+     * gRPC read calls return them, while they leave the metadata map empty (Factry v8.2.3).
+     */
+    static final String IGNITION_DATA_TYPE_SETTING = "ignitionDataType";
+
+    /**
+     * Ignition tag property that holds the tag's History Deadband Style (an InterpolationMode
+     * name). Ignition sends it as metadata every time a tag's history is configured, at every
+     * start and on every change, even with Include Metadata off (AtomicHistoryActor).
+     */
+    static final String DEADBAND_STYLE = "historicalDeadbandStyle";
+
+    /**
+     * Measurement setting that keeps the tag's Deadband Style, so that another gateway, and this
+     * one before Ignition sends the metadata, can draw the tag as Ignition's own historians do.
+     */
+    static final String DEADBAND_STYLE_SETTING = "ignitionDeadbandStyle";
+
+    /** The metadata cached for a tag, or null. */
+    Map<String, String> tagMetadata(String tagPath) {
+        return tagMetadata.get(tagPath);
+    }
+
+    /**
+     * The tag property {@code property} of the tag {@code tagPath} that reads {@code m}: from the
+     * metadata Ignition sent this gateway when {@code m} is the measurement this collector writes
+     * that tag to, else from the measurement setting {@code setting}. Null when neither has it.
+     * Another collector's measurement with the same name may be another gateway's tag, configured
+     * differently.
+     */
+    String tagProperty(String tagPath, Measurement m, String collectorUUID, String property, String setting) {
+        Map<String, String> metadata = tagMetadata.get(tagPath);
+        if (metadata != null && metadata.get(property) != null) {
+            Measurement own = getMeasurementByName(tagPath);
+            if (own != null && own.getUuid().equals(m.getUuid()) && collectorUUID != null
+                    && collectorUUID.equalsIgnoreCase(own.getCollectorUUID())) {
+                return metadata.get(property);
+            }
+        }
+        return stringSetting(m, setting);
+    }
+
+    /** A string setting of a measurement, or null when there is none. */
+    static String stringSetting(Measurement m, String name) {
+        Value v = m.getSettings().getFieldsMap().get(name);
+        return v != null && v.getKindCase() == Value.KindCase.STRING_VALUE ? v.getStringValue() : null;
+    }
+
+    /**
+     * The Deadband Style to store for a tag: the concrete mode, as the SQL historian stores it
+     * (InterpolationMode.getConcreteMode), so that another gateway, which may not know the tag's
+     * data type, still holds an integer tag with Auto. Auto stays Auto when the type is unknown.
+     */
+    static String concreteStyle(String style, String ignitionDataType) {
+        if (style == null) {
+            return null;
+        }
+        try {
+            InterpolationMode mode = InterpolationMode.valueOf(style);
+            DataTypeClass typeClass = null;
+            if (ignitionDataType != null) {
+                // The element type for an array, as Ignition picks the style for one
+                // (AtomicHistoryActor.configure): Float8Array's own class is DataSet.
+                typeClass = DataType.valueOf(ignitionDataType).getComponentDataType().getTypeClass();
+            }
+            if (mode == InterpolationMode.Auto && typeClass == null) {
+                return style;
+            }
+            return mode.getConcreteMode(typeClass).name();
+        } catch (IllegalArgumentException e) {
+            return style;
+        }
+    }
+
+    /** The measurement settings the module keeps from a tag's metadata, setting name to value. */
+    static Map<String, String> derivedSettings(Map<String, String> metadata) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (metadata == null) {
+            return out;
+        }
+        String type = metadata.get(IGNITION_DATA_TYPE);
+        out.put(IGNITION_DATA_TYPE_SETTING, type);
+        out.put(DEADBAND_STYLE_SETTING, concreteStyle(metadata.get(DEADBAND_STYLE), type));
+        out.values().removeIf(Objects::isNull);
+        return out;
+    }
+
+    /** {@code settings} with the derived ones put over it. */
+    static Struct withDerived(Struct settings, Map<String, String> derived) {
+        Struct.Builder b = settings.toBuilder();
+        derived.forEach((name, value) -> b.putFields(name, Value.newBuilder().setStringValue(value).build()));
+        return b.build();
     }
 
     /** Factry derives EngineeringSpecs from a nested "Config" attribute group with these keys. */
@@ -508,6 +617,13 @@ public class MeasurementCache {
 
         if (metadata == null || metadata.isEmpty()) {
             return builder.build();
+        }
+
+        // The tag's data type and Deadband Style go to the settings, which the gRPC read calls
+        // return.
+        Struct settings = withDerived(Struct.getDefaultInstance(), derivedSettings(metadata));
+        if (settings.getFieldsCount() > 0) {
+            builder.setSettings(settings);
         }
 
         Struct.Builder config = Struct.newBuilder();
