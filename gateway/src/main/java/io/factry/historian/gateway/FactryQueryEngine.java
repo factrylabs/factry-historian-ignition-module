@@ -570,6 +570,20 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         return new IllegalStateException("Factry Historian read failed: " + detail, e);
     }
 
+    /**
+     * Errors that say Factry itself cannot be read (down, too slow, token refused), not that one
+     * measurement failed. Those fail the whole read: asking the next pen only adds to the wait.
+     */
+    static boolean failsEveryPen(Exception e) {
+        if (!(e instanceof StatusRuntimeException s)) {
+            return false;
+        }
+        return switch (s.getStatus().getCode()) {
+            case UNAVAILABLE, DEADLINE_EXCEEDED, UNAUTHENTICATED, CANCELLED -> true;
+            default -> false;
+        };
+    }
+
     /** The quality a pen's column gets when Factry refuses that pen, with Factry's reason. */
     private static QualityCode penFailed(Exception e) {
         return QualityCode.Bad_Failure.derive("Factry Historian read failed: " + e.getMessage());
@@ -669,6 +683,12 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                         }
                     }
                 } catch (Exception e) {
+                    // Factry itself cannot be read: the next pen would wait for the same timeout,
+                    // so fail the read now. With FillMode.DERIVED each pen is its own query, and
+                    // this exception also ends Ignition's loop over those queries.
+                    if (failsEveryPen(e)) {
+                        throw e;
+                    }
                     // Mark only this pen, so the other pens still draw. This holds when it is the
                     // only pen too: with FillMode.DERIVED each pen is its own query.
                     logger.error("Error querying aggregated data for: " + tagPath, e);

@@ -299,6 +299,7 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 **`doQueryAggregated(options, processor)`**:
 - Same pattern but adds aggregation function and interval to the request
 - A pen Factry refuses on its own reads null with `Bad_Failure` on every row, and the other pens keep their data. Ignition shows `onKeyFailure` after its processor is initialized as `Bad_NotFound`, so `HeldInit` initializes it only after every pen is read, with each failed pen's quality in the context, as `mapKeysToNodes` does for an unknown tag. It holds the points until then. A String tag has only LastValue and Count (Factry 8.2.3 refuses the others); the rest read `Bad_Unsupported` the same way
+- When Factry itself cannot be read (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `UNAUTHENTICATED`, `CANCELLED`), the read fails as a whole at the first pen, instead of waiting for the same timeout on every pen. Other errors, such as `UNKNOWN` while Factry's database is down, still mark each pen `Bad_Failure`: with `FillMode.DERIVED` each pen is its own query, in one loop that the first error ends
 - Supports 11 aggregation types mapped to Factry function names:
 
 | Ignition | Factry |
