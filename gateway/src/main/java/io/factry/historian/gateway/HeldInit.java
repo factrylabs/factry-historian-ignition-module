@@ -2,14 +2,17 @@ package io.factry.historian.gateway;
 
 import com.inductiveautomation.historian.common.model.HistorianProperties;
 import com.inductiveautomation.historian.common.model.data.AggregatedPoint;
+import com.inductiveautomation.historian.common.model.data.AtomicPoint;
 import com.inductiveautomation.historian.common.model.data.DataPoint;
 import com.inductiveautomation.historian.common.model.data.DataPointType;
 import com.inductiveautomation.historian.common.model.options.AggregatedQueryKey;
 import com.inductiveautomation.historian.common.model.options.DataPointQueryKey;
+import com.inductiveautomation.historian.common.model.options.RawQueryKey;
 import com.inductiveautomation.historian.gateway.api.query.processor.AggregatedPointProcessor;
 import com.inductiveautomation.historian.gateway.api.query.processor.DefaultProcessingContext;
 import com.inductiveautomation.historian.gateway.api.query.processor.ProcessingContext;
 import com.inductiveautomation.historian.gateway.api.query.processor.QueriedPointProcessor;
+import com.inductiveautomation.historian.gateway.api.query.processor.RawPointProcessor;
 import com.inductiveautomation.ignition.common.config.Property;
 import com.inductiveautomation.ignition.common.model.values.QualityCode;
 
@@ -44,6 +47,12 @@ abstract class HeldInit<P extends DataPoint<?>, K extends DataPointQueryKey>
 
     HeldInit(QueriedPointProcessor<P, K, DataPointType> processor) {
         this.processor = processor;
+    }
+
+    static final class Raw extends HeldInit<AtomicPoint<?>, RawQueryKey> implements RawPointProcessor {
+        Raw(RawPointProcessor processor) {
+            super(processor);
+        }
     }
 
     static final class Aggregated extends HeldInit<AggregatedPoint<?, ?>, AggregatedQueryKey>

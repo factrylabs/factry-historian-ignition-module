@@ -320,9 +320,11 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     }
 
     @Override
-    protected Optional<Integer> doQueryRaw(RawQueryOptions options, RawPointProcessor processor) {
+    protected Optional<Integer> doQueryRaw(RawQueryOptions options, RawPointProcessor ignition) {
         logger.debug("Raw query request: " + options);
         long startMs = System.currentTimeMillis();
+        // Ignition's processor is initialized once Factry has been read (see HeldInit).
+        HeldInit.Raw processor = new HeldInit.Raw(ignition);
 
         try {
             // Map each query key to its historian node AND initialize the processor with
@@ -402,6 +404,9 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             // applies limit and offset to each series (measurement and status) on its own, in time
             // order, so the same offset moves every series forward together. A series that returns
             // fewer points than the limit is done; only measurements with a full series go on.
+            //
+            // A pen Factry refuses on its own is marked Bad_Failure and the other pens still draw.
+            Set<String> refused = new HashSet<>();
             int pageSize = RAW_QUERY_PAGE_SIZE;
             List<String> pending = measurementUUIDs;
             long offset = 0;
@@ -438,7 +443,34 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                         logger.debug("Raw query page too large, retrying with page size " + pageSize);
                         continue;
                     }
-                    throw e;
+                    Map<String, StatusRuntimeException> failed = penFailures(reqBuilder.build(), pending, e);
+                    // A pen Factry refuses does not fail the read: Ignition runs one query per
+                    // historian in a loop that the first error ends, so an error here would also
+                    // drop other historians' pens from the chart. The read fails when Factry
+                    // itself cannot be read, or when no pen can be blamed (the request for all pens
+                    // failed, but each pen alone reads fine).
+                    if (failed.isEmpty()) {
+                        throw e;
+                    }
+                    failed.forEach((uuid, why) -> processor.onKeyFailure(uuidToKeyMap.get(uuid), penFailed(why)));
+                    refused.addAll(failed.keySet());
+                    // It also fails when every pen is refused, as when Factry's own database is
+                    // down (UNKNOWN on every call). Raw rows come only from points, so Bad_Failure
+                    // columns alone would be an empty, Good result: the same as no data.
+                    if (refused.size() == measurementUUIDs.size()) {
+                        throw failed.values().iterator().next();
+                    }
+                    // Start over without the refused pens. Their points must go (the column reads
+                    // Bad_Failure from the context; old points would make it look partly good),
+                    // and with returnSize they may have decided which other pens stopped paging.
+                    // Rare, so reading again is cheaper than undoing that.
+                    pointsByUuid.clear();
+                    lastTsBySeries.clear();
+                    collected = 0;
+                    offset = 0;
+                    pending = new ArrayList<>(measurementUUIDs);
+                    pending.removeAll(refused);
+                    continue;
                 }
 
                 // Each page should start where the previous one ended. A Factry that ignores offset
@@ -531,6 +563,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                 merged = merged.subList(0, returnSize);
             }
 
+            processor.initialize();
             int totalPoints = 0;
             for (RawPt p : merged) {
                 AtomicPoint<?> atomicPoint = DataPointFactory.createAtomicPoint(
@@ -582,6 +615,36 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             case UNAVAILABLE, DEADLINE_EXCEEDED, UNAUTHENTICATED, CANCELLED -> true;
             default -> false;
         };
+    }
+
+    /**
+     * The pens to blame for a raw page that failed as a whole, with the error each one got: each
+     * pen asked for the same page on its own, and the ones that fail again. Factry answers one
+     * request for all pens, so one pen it cannot read would otherwise fail every pen. None when
+     * Factry itself cannot be read. A single pen is to blame without asking again.
+     */
+    private Map<String, StatusRuntimeException> penFailures(
+            QueryTimeseriesRequest page, List<String> pens, StatusRuntimeException e) {
+        if (failsEveryPen(e)) {
+            return Map.of();
+        }
+        if (pens.size() == 1) {
+            logger.error("Error querying raw data for measurement " + pens.get(0), e);
+            return Map.of(pens.get(0), e);
+        }
+        Map<String, StatusRuntimeException> failed = new LinkedHashMap<>();
+        for (String uuid : pens) {
+            try {
+                grpcClient.queryTimeseries(page.toBuilder().clearMeasurementUUIDs().addMeasurementUUIDs(uuid).build());
+            } catch (StatusRuntimeException alone) {
+                if (failsEveryPen(alone)) {
+                    return Map.of();
+                }
+                logger.error("Error querying raw data for measurement " + uuid, alone);
+                failed.put(uuid, alone);
+            }
+        }
+        return failed;
     }
 
     /** The quality a pen's column gets when Factry refuses that pen, with Factry's reason. */
