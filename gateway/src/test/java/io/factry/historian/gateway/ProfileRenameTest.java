@@ -48,6 +48,16 @@ class ProfileRenameTest {
         }
     }
 
+    /** The connection is compared and may end up in a log or a debugger; the token must not. */
+    @Test
+    void connectionTextLeavesTheTokenOut() {
+        var connection = new FactryHistoryProvider.Connection("historian", 8001, "collector",
+                "header.payload.signature", true, false, null, false);
+
+        assertFalse(connection.toString().contains("signature"), connection.toString());
+        assertTrue(connection.toString().contains("historian"), connection.toString());
+    }
+
     @Test
     void renameWarnsWhatTheOldEngineHolds() throws Exception {
         provider = started("factry-r");
