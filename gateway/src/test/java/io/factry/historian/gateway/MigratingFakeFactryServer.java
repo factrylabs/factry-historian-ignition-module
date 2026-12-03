@@ -4,11 +4,16 @@ import com.google.protobuf.Empty;
 import com.google.protobuf.Struct;
 import io.factry.historian.proto.Collector;
 import io.factry.historian.proto.HistorianInfo;
+import io.factry.historian.proto.Measurement;
+import io.factry.historian.proto.MeasurementRequest;
+import io.factry.historian.proto.Measurements;
 import io.factry.historian.proto.MigrationRequest;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -54,9 +59,39 @@ final class MigratingFakeFactryServer extends FakeFactryServer {
         // measurement's whole settings Struct (checked live on v8.2.3 and v8.3.1).
         collectorSettings = request.getSettings();
         for (var change : request.getMeasurementSettingsList()) {
+            Measurement before = measurement(change.getMeasurementUUID());
+            if (before != null) {
+                staleSettings.putIfAbsent(change.getMeasurementUUID(), before.getSettings());
+            }
             replaceSettings(change.getMeasurementUUID(), change.getSettings());
         }
         observer.onNext(Empty.getDefaultInstance());
+        observer.onCompleted();
+    }
+
+    /**
+     * The settings GetMeasurements still serves after MigrateSettings changed them, per
+     * measurement: Factry v8.3.1 keeps answering the old ones there (checked live), while
+     * GetMeasurementsByFilter shows the new ones at once.
+     */
+    private final Map<String, Struct> staleSettings = new ConcurrentHashMap<>();
+
+    /** Every GetMeasurements call, in order. */
+    final List<MeasurementRequest> measurementRequests = new CopyOnWriteArrayList<>();
+
+    /**
+     * Every measurement of the collector asked for, as GetMeasurements answers without a since.
+     * It ignores since: the tests that need it use FakeFactry.
+     */
+    @Override
+    public void getMeasurements(MeasurementRequest request, StreamObserver<Measurements> observer) {
+        measurementRequests.add(request);
+        List<Measurement> found = measurements().stream()
+                .filter(m -> m.getCollectorUUID().equals(request.getCollectorUUID()))
+                .map(m -> staleSettings.containsKey(m.getUuid())
+                        ? m.toBuilder().setSettings(staleSettings.get(m.getUuid())).build() : m)
+                .toList();
+        observer.onNext(Measurements.newBuilder().addAllMeasurements(found).build());
         observer.onCompleted();
     }
 

@@ -83,6 +83,11 @@ class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements AutoCl
         measurements.computeIfPresent(uuid, (k, m) -> m.toBuilder().setSettings(settings).build());
     }
 
+    /** Every measurement, in no particular order. */
+    List<Measurement> measurements() {
+        return List.copyOf(measurements.values());
+    }
+
     /** Every GetMeasurementsByFilter call, in order. */
     final List<GetMeasurementsByFilterRequest> filterRequests = new CopyOnWriteArrayList<>();
 

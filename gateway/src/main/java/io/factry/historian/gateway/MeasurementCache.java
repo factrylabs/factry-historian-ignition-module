@@ -95,6 +95,11 @@ public class MeasurementCache {
         this.pollBackoffMs = pollBackoffMs.clone();
     }
 
+    /** The scheduled update. */
+    public void sync(FactryGrpcClient grpcClient) {
+        refresh(grpcClient);
+    }
+
     public void refresh(FactryGrpcClient grpcClient) {
         try {
             String ownCollectorUUID = grpcClient.getCollectorUUID();

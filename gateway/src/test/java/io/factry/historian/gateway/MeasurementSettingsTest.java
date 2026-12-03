@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -302,6 +303,33 @@ class MeasurementSettingsTest {
                 } finally {
                     client.shutdown();
                 }
+            }
+        }
+    }
+
+    @Test
+    void aSyncAfterAMigration_keepsTheSentSettings() throws Exception {
+        // GetMeasurements, which the scheduled sync reads, keeps serving the settings from before
+        // MigrateSettings (Factry v8.3.1, checked live).
+        try (MigratingFakeFactryServer server = new MigratingFakeFactryServer()) {
+            String own = server.addMeasurement("default/out", "number", "collector",
+                    settings(TYPE, "Float8", STYLE, "Analog_Compressed"));
+            FactryGrpcClient client = server.client();
+            try {
+                MeasurementCache cache = cacheWithPending(client);
+                cache.syncTagSettings(client);
+                assertEquals(1, server.migrations.size());
+
+                cache.sync(client);
+
+                assertFalse(server.measurementRequests.isEmpty(), "the sync reads GetMeasurements");
+                assertEquals(settings(TYPE, "Float8", STYLE, "Discrete"), cache.getMeasurementByUUID(own).getSettings());
+                // So the same metadata again sends nothing.
+                storage(client, cache).doStoreMetadata(List.of(metadata("out", InterpolationMode.Discrete)));
+                cache.syncTagSettings(client);
+                assertEquals(1, server.migrations.size());
+            } finally {
+                client.shutdown();
             }
         }
     }
