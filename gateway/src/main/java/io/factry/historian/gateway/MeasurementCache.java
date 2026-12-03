@@ -17,6 +17,7 @@ import io.factry.historian.proto.GetAssetsRequest;
 import io.factry.historian.proto.GetMeasurementsByFilterRequest;
 import io.factry.historian.proto.Measurement;
 import io.factry.historian.proto.MetadataProperty;
+import io.factry.historian.proto.MigrateMeasurementSettings;
 import io.factry.historian.proto.MeasurementRequest;
 import io.factry.historian.proto.Measurements;
 import io.factry.historian.proto.Pagination;
@@ -73,6 +74,9 @@ public class MeasurementCache {
      * only, so a measurement created again later (deleted in Factry) would get none.
      */
     private final ConcurrentHashMap<String, Map<String, String>> tagMetadata = new ConcurrentHashMap<>();
+
+    /** Set once a refresh has listed Factry's measurements. */
+    private volatile boolean loaded;
 
     private final int pageSize = ModuleProperties.getMeasurementCachePageSize();
 
@@ -142,6 +146,7 @@ public class MeasurementCache {
             uuidToMeasurement.putAll(freshMeasurements);
             tagPathToUUID = new ConcurrentHashMap<>(freshPaths);
             uuidToMeasurement = new ConcurrentHashMap<>(freshMeasurements);
+            loaded = true;
             logger.info("Measurement cache refreshed, {} active of {} total from Factry",
                     freshPaths.size(), serverTotal == Long.MAX_VALUE ? offset : serverTotal);
 
@@ -776,7 +781,7 @@ public class MeasurementCache {
         if (properties == null || properties.isEmpty()) {
             return;
         }
-        // Copy on write, so a create reading the map never sees it change.
+        // Copy on write, so a create or a settings sync reading the map never sees it change.
         tagMetadata.merge(tagPath, Collections.unmodifiableMap(new HashMap<>(properties)),
                 (existing, incoming) -> {
                     Map<String, String> merged = new HashMap<>(existing);
@@ -864,7 +869,10 @@ public class MeasurementCache {
         }
     }
 
-    /** The measurement settings the module keeps from a tag's metadata, setting name to value. */
+    /**
+     * The measurement settings the module keeps from a tag's metadata, setting name to value.
+     * Kept up to date on the measurement by {@link #syncTagSettings}; a new one is one line here.
+     */
     static Map<String, String> derivedSettings(Map<String, String> metadata) {
         Map<String, String> out = new LinkedHashMap<>();
         if (metadata == null) {
@@ -882,6 +890,193 @@ public class MeasurementCache {
         Struct.Builder b = settings.toBuilder();
         derived.forEach((name, value) -> b.putFields(name, Value.newBuilder().setStringValue(value).build()));
         return b.build();
+    }
+
+    /** Most measurements in one MigrateSettings call. */
+    static final int MIGRATE_BATCH = 500;
+
+    /** Most MigrateSettings calls per {@link #syncTagSettings}. */
+    static final int MIGRATE_BATCHES_PER_RUN = 2;
+
+    /** Tags whose derived settings may differ from their own measurement's; see {@link #syncTagSettings}. */
+    private final Set<String> settingsPending = ConcurrentHashMap.newKeySet();
+
+    /** Runs one {@link #syncTagSettings} at a time. */
+    private final Object settingsLock = new Object();
+
+    /**
+     * The gRPC status codes of failed MigrateSettings calls already logged: once per code per
+     * profile, since a proxy in front of Factry may refuse the call on purpose.
+     */
+    private final Set<io.grpc.Status.Code> migrateFailuresLogged = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Set once Factry refuses MigrateSettings for good (PermissionDenied: a proxy that refuses it
+     * on purpose; Unimplemented: a Factry without it). No more calls until the profile restarts.
+     */
+    private volatile String migrateRefused;
+
+    /**
+     * Null until GetInfo answered; then "" when this Factry's version was checked live with
+     * MigrateSettings (v8.2.3 to v8.3.x), else why the module does not call it.
+     */
+    private volatile String versionRefusal;
+
+    /** Logged once: GetInfo failed. */
+    private volatile boolean versionReadFailureLogged;
+
+    /** The unchecked version last logged, so a version is logged once. */
+    private volatile String versionRefusalLogged;
+
+    /**
+     * Marks tags whose metadata was just stored: their derived settings are compared with their
+     * measurement's, and sent if they differ, by the next {@link #syncTagSettings}. Called on the
+     * store-and-forward thread, so it asks Factry nothing.
+     */
+    void markSettingsPending(Collection<String> tagPaths) {
+        settingsPending.addAll(tagPaths);
+    }
+
+    /**
+     * The Active measurement of this collector with the name {@code tagPath}, whose settings
+     * {@link #syncTagSettings} keeps up to date; null when the cache has none.
+     */
+    Measurement settingsTarget(String tagPath, String collectorUUID) {
+        Measurement m = getMeasurementByName(tagPath);
+        return m != null && collectorUUID != null && collectorUUID.equalsIgnoreCase(m.getCollectorUUID()) ? m : null;
+    }
+
+    /**
+     * Keeps the settings the module derives from the pending tags' metadata
+     * ({@link #derivedSettings}) up to date on the measurement this collector writes each tag
+     * to, with MigrateSettings, in calls of at most {@link #MIGRATE_BATCH}. Runs from the
+     * scheduler right after the cache refresh, until each tag's settings are stored: Ignition
+     * sends the metadata at every start and on every change of a tag's history configuration.
+     *
+     * <p>MigrateSettings replaces each measurement's whole settings Struct, so each entry is the
+     * cached copy, just refreshed, plus the derived settings: other settings are kept. Only the
+     * Active measurements the cache holds are sent; a tag without one is dropped (a measurement
+     * still to be created gets the settings at creation). Another collector's measurement is
+     * never changed. A failure changes nothing. After PermissionDenied or Unimplemented, or with
+     * a Factry version not checked live, no more calls are made until the profile restarts
+     * (logged once at INFO); any other failure is logged once per status code and tried again at
+     * the next run.
+     */
+    void syncTagSettings(FactryGrpcClient grpcClient) {
+        synchronized (settingsLock) {
+            String collectorUUID = grpcClient.getCollectorUUID();
+            // Not loaded: settingsTarget knows no measurement yet, and the pending tags would be dropped.
+            if (settingsPending.isEmpty() || migrateRefused != null || !loaded
+                    || collectorUUID == null || collectorUUID.isEmpty() || !migrationSupported(grpcClient)) {
+                return;
+            }
+            // Measurement UUID to the settings to send and the tags they come from.
+            Map<String, Struct> settingsByUuid = new LinkedHashMap<>();
+            Map<String, Map<String, String>> derivedByUuid = new HashMap<>();
+            Map<String, List<String>> pathsByUuid = new HashMap<>();
+            for (String path : List.copyOf(settingsPending)) {
+                Map<String, String> derived = derivedSettings(tagMetadata.get(path));
+                Measurement m = derived.isEmpty() ? null : settingsTarget(path, collectorUUID);
+                Struct settings = m == null ? null : withDerived(m.getSettings(), derived);
+                if (m == null || settings.equals(m.getSettings())) {
+                    // Nothing to send.
+                    settingsPending.remove(path);
+                    continue;
+                }
+                settingsByUuid.put(m.getUuid(), settings);
+                derivedByUuid.put(m.getUuid(), derived);
+                pathsByUuid.computeIfAbsent(m.getUuid(), u -> new ArrayList<>()).add(path);
+            }
+            List<String> uuids = new ArrayList<>(settingsByUuid.keySet());
+            // A few batches per run: the scheduler thread also refreshes the cache. The rest stay
+            // pending for the next run.
+            int end = Math.min(uuids.size(), MIGRATE_BATCHES_PER_RUN * MIGRATE_BATCH);
+            for (int from = 0; from < end; from += MIGRATE_BATCH) {
+                List<String> batch = uuids.subList(from, Math.min(end, from + MIGRATE_BATCH));
+                List<MigrateMeasurementSettings> request = new ArrayList<>();
+                for (String uuid : batch) {
+                    request.add(MigrateMeasurementSettings.newBuilder()
+                            .setMeasurementUUID(uuid).setSettings(settingsByUuid.get(uuid)).build());
+                }
+                try {
+                    grpcClient.migrateMeasurementSettings(request);
+                } catch (RuntimeException e) {
+                    io.grpc.Status.Code code = io.grpc.Status.fromThrowable(e).getCode();
+                    if (code == io.grpc.Status.Code.PERMISSION_DENIED || code == io.grpc.Status.Code.UNIMPLEMENTED) {
+                        migrateRefused = e.getMessage();
+                        logger.info("Factry refuses to store the measurement settings derived from the tags ({});"
+                                + " not tried again until the profile restarts.", e.getMessage());
+                    } else if (migrateFailuresLogged.add(code)) {
+                        logger.info("Factry did not store the settings of {} measurement(s) ({}); tried again"
+                                + " later. Logged once per answer.", request.size(), e.getMessage());
+                    }
+                    return;
+                }
+                for (String uuid : batch) {
+                    // Into the cached copy, so the same metadata again sends nothing.
+                    Struct settings = settingsByUuid.get(uuid);
+                    uuidToMeasurement.computeIfPresent(uuid, (k, cur) -> cur.toBuilder().setSettings(settings).build());
+                    for (String path : pathsByUuid.get(uuid)) {
+                        // Unless new metadata came in during the call.
+                        if (derivedByUuid.get(uuid).equals(derivedSettings(tagMetadata.get(path)))) {
+                            settingsPending.remove(path);
+                        }
+                    }
+                }
+                logger.debug("Stored the derived settings of {} measurement(s)", batch.size());
+            }
+        }
+    }
+
+    /**
+     * Whether this Factry's version is one MigrateSettings was checked live on (v8.2.3 to v8.3.x):
+     * the call also replaces the collector's own settings, and an unchecked version may do more.
+     */
+    private boolean migrationSupported(FactryGrpcClient grpcClient) {
+        // One read: forgetFactryVersion() may null the field from another thread meanwhile.
+        String refusal = versionRefusal;
+        if (refusal == null) {
+            String version;
+            try {
+                version = grpcClient.getInfo().getVersion();
+            } catch (RuntimeException e) {
+                if (!versionReadFailureLogged) {
+                    versionReadFailureLogged = true;
+                    logger.info("Could not read Factry's version ({}), so the settings derived from the tags are not"
+                            + " stored yet; asked again at every run. Logged once.", e.getMessage());
+                }
+                return false;
+            }
+            refusal = checkedVersion(version) ? "" : version;
+            versionRefusal = refusal;
+            if (!refusal.isEmpty() && !version.equals(versionRefusalLogged)) {
+                versionRefusalLogged = version;
+                logger.info("Factry {} is not a version MigrateSettings was checked on (v8.2.3 to v8.3.x), so the"
+                        + " settings derived from the tags are not stored on existing measurements.", version);
+            }
+        }
+        return refusal.isEmpty();
+    }
+
+    /**
+     * Forgets Factry's version, to read it again at the next {@link #syncTagSettings}: after a
+     * failed connection check or a reconnect, Factry may have been upgraded underneath.
+     */
+    void forgetFactryVersion() {
+        versionRefusal = null;
+    }
+
+    /** True for v8.2.3 and later v8.2 versions, and every v8.3 version. */
+    static boolean checkedVersion(String version) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^v?(\\d+)\\.(\\d+)\\.(\\d+)").matcher(
+                version == null ? "" : version.trim());
+        if (!m.find()) {
+            return false;
+        }
+        int major = Integer.parseInt(m.group(1));
+        int minor = Integer.parseInt(m.group(2));
+        int patch = Integer.parseInt(m.group(3));
+        return major == 8 && (minor == 3 || (minor == 2 && patch >= 3));
     }
 
     /** Factry derives EngineeringSpecs from a nested "Config" attribute group with these keys. */

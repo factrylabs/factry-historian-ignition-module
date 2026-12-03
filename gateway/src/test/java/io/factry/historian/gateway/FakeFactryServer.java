@@ -1,6 +1,7 @@
 package io.factry.historian.gateway;
 
 import com.google.protobuf.Struct;
+import com.google.protobuf.util.Timestamps;
 import io.factry.historian.proto.Assets;
 import io.factry.historian.proto.Collectors;
 import io.factry.historian.proto.GetAssetsRequest;
@@ -37,7 +38,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * it lists measurements (paged, filtered by collector and keyword). The module talks to it
  * through a real {@link FactryGrpcClient}.
  */
-final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements AutoCloseable {
+class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements AutoCloseable {
 
     private final Map<String, Measurement> measurements = new ConcurrentHashMap<>();
     private final Server server;
@@ -64,6 +65,22 @@ final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements 
 
     Measurement measurement(String uuid) {
         return measurements.get(uuid);
+    }
+
+    /** Sets a measurement's status, as a change in Factry does. */
+    void change(String uuid, String status) {
+        measurements.compute(uuid, (k, m) -> m.toBuilder().setStatus(status).build());
+    }
+
+    /** Changes a measurement's settings as an operator in Factry would. */
+    void editSettings(String uuid, Struct settings) {
+        measurements.compute(uuid, (k, m) -> m.toBuilder().setSettings(settings)
+                .setUpdatedAt(Timestamps.fromMillis(System.currentTimeMillis())).build());
+    }
+
+    /** Replaces a measurement's settings as MigrateSettings does, if Factry has it. */
+    void replaceSettings(String uuid, Struct settings) {
+        measurements.computeIfPresent(uuid, (k, m) -> m.toBuilder().setSettings(settings).build());
     }
 
     /** Every GetMeasurementsByFilter call, in order. */

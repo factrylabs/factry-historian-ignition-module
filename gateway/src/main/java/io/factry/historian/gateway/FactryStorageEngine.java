@@ -10,9 +10,9 @@ import com.inductiveautomation.historian.common.model.data.StorageResult;
 import com.inductiveautomation.ignition.common.util.LoggerEx;
 import com.inductiveautomation.ignition.gateway.model.GatewayContext;
 
-import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,12 +31,24 @@ public class FactryStorageEngine extends AbstractStorageEngine {
         MeasurementCache measurementCache,
         HistorianMetrics metrics
     ) {
+        this(context, historianName, settings, grpcClient, measurementCache, metrics, new WriteHealth());
+    }
+
+    public FactryStorageEngine(
+        GatewayContext context,
+        String historianName,
+        FactryHistorianSettings settings,
+        FactryGrpcClient grpcClient,
+        MeasurementCache measurementCache,
+        HistorianMetrics metrics,
+        WriteHealth writeHealth
+    ) {
         super(context, historianName, LoggerEx.newBuilder().build(FactryStorageEngine.class),
                 QualifiedPathAdapter.DEFAULT, ImmediateStorageStrategy.create(historianName));
         this.settings = settings;
         this.measurementCache = measurementCache;
         this.metrics = metrics;
-        this.pointWriter = new PointWriter(grpcClient, measurementCache, metrics);
+        this.pointWriter = new PointWriter(grpcClient, measurementCache, metrics, writeHealth);
         logger.debug("Factry Storage Engine initialized with gRPC target: " +
                 settings.getGrpcHost() + ":" + settings.getGrpcPort());
     }
@@ -55,13 +67,10 @@ public class FactryStorageEngine extends AbstractStorageEngine {
             return pointWriter.write(points);
         } catch (StatusRuntimeException e) {
             metrics.recordStoreError();
-            Status.Code code = e.getStatus().getCode();
-            if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED) {
-                logger.warn("Connection error storing points, S&F will retry: " + e.getMessage());
-                return StorageResult.exception(e, points);
-            }
-            logger.error("Server rejected points (" + code + "): " + e.getMessage());
-            return StorageResult.failure(points);
+            // Logged by WriteHealth, once per answer rather than once per flush.
+            // Always attach the error. TagHistoryDataSinkBridge only keeps a batch in S&F when the
+            // result carries one; a failure without an error counts as handled and the points are lost.
+            return StorageResult.exception(e, points);
         } catch (Exception e) {
             metrics.recordStoreError();
             logger.error("Unexpected error storing points via gRPC", e);
@@ -73,8 +82,10 @@ public class FactryStorageEngine extends AbstractStorageEngine {
     protected StorageResult<MetadataPoint> doStoreMetadata(List<MetadataPoint> metadataPoints) {
         // Factry doesn't support updating metadata after creation, but we cache the
         // properties so they can be applied as initial values when a measurement is
-        // first created via MeasurementCache.getOrCreateUUID().
+        // first created via MeasurementCache.getOrCreateUUID(). The settings the module derives
+        // from it (data type, Deadband Style) are kept up to date on existing measurements.
         logger.debug("doStoreMetadata called with " + metadataPoints.size() + " points");
+        List<String> stored = new ArrayList<>();
         for (MetadataPoint point : metadataPoints) {
             String tagPath = TagPathUtil.storagePathToStoredPath(point.source().toString());
             com.inductiveautomation.ignition.common.config.PropertySet ps = point.value();
@@ -88,15 +99,20 @@ public class FactryStorageEngine extends AbstractStorageEngine {
                 }
                 // With Include Metadata on, Ignition sends what it finds iterating the tag's config
                 // (AtomicHistoryActor.calculateMetadataToStore), which can leave a style at its
-                // default, Auto, out.
+                // default, Auto, out. Without this a change from Discrete back to Auto would keep
+                // Discrete, since the cache merges what it is given.
                 if (!properties.isEmpty() && !properties.containsKey(MeasurementCache.DEADBAND_STYLE)) {
                     properties.put(MeasurementCache.DEADBAND_STYLE, "Auto");
                 }
                 if (!properties.isEmpty()) {
                     measurementCache.storeMetadata(tagPath, properties);
+                    stored.add(tagPath);
                 }
             }
         }
+        // Factry is asked nothing here, on the store-and-forward thread: the scheduler stores the
+        // settings derived from the metadata (MeasurementCache.syncTagSettings).
+        measurementCache.markSettingsPending(stored);
         return StorageResult.success(metadataPoints);
     }
 
@@ -117,7 +133,7 @@ public class FactryStorageEngine extends AbstractStorageEngine {
         // then silently drops the points (failure has no error, so no DataStorageException is thrown).
         //
         // Buffering during downtime is handled by toggling the S&F sink's accepting state
-        // in FactryHistoryProvider.getStatus(). When the sink is not accepting, S&F keeps
+        // in FactryHistoryProvider.refreshConnectionStatus(). When the sink is not accepting, S&F keeps
         // points in pending without attempting to forward them.
         //
         // Verified by decompiling AbstractStorageEngine and TagHistoryDataSinkBridge
