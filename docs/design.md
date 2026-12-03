@@ -239,6 +239,8 @@ Implements `HistoricalNode` — the Ignition SDK's representation of a browsable
 - `"boolean"` → `DataType.Boolean`
 - `"number"` → `DataType.Float8`
 - `"string"` → `DataType.String`
+- a `number` measurement whose `ignitionDataType` is `DateTime` (from the tag's metadata, else the measurement setting) → `DataType.DateTime`. Factry keeps the dates as epoch milliseconds; Ignition turns them into `java.util.Date` by the column type, raw and aggregated. LastValue, Minimum, Maximum, MinMax, Average and SimpleAverage of such a tag are Dates and Count is a number; Sum, Range, Variance and StdDev fail the key with `Bad_Unsupported`. Measurements created before the setting existed read back as numbers until it is added in Factry (`PUT /api/measurements/{uuid}` with the measurement's other fields unchanged; the bulk `PATCH` refuses it).
+- A Count of a tag that is not a number (String, DateTime) gets a number column (`CountAsNumber`): Ignition types a Count column after the tag, so it would otherwise return the text `"600"` or a Date in 1970.
 
 It also carries the tag's Ignition data type and Deadband Style, when known, to pick how empty buckets are filled (`derivedFill`, see **Fill per Deadband Style** under `FactryQueryEngine.java`).
 
