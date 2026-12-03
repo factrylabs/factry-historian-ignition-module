@@ -152,5 +152,35 @@ class PointWriterTest {
             assertEquals(0, factry.lookups);
             assertEquals(List.of("u1"), sentUUIDs());
         }
+
+        @Test
+        void itIsLoggedOnceUntilTheTagIsWrittenAgain() {
+            factry.add("default/Tank/Temp", "disc-uuid", "Discovered");
+            cache.refresh(factry);
+            RefusalLog log = writer.refusalLog();
+
+            writer.write(List.of(point("Tank/Temp", 1.0)));
+            assertTrue(log.isReported("default/Tank/Temp"));
+            writer.write(List.of(point("Tank/Temp", 2.0, 2_000L)));
+            assertTrue(log.isReported("default/Tank/Temp"));
+
+            factry.setStatus("disc-uuid", "Active");
+            cache.refresh(factry);
+            writer.write(List.of(point("Tank/Temp", 3.0, 3_000L)));
+
+            assertFalse(log.isReported("default/Tank/Temp"), "a later refusal is logged again");
+            assertEquals(List.of("disc-uuid"), sentUUIDs());
+        }
+
+        @Test
+        void clearingTheRefusalsLogsThemAgain() {
+            factry.add("default/Tank/Temp", "disc-uuid", "Discovered");
+            cache.refresh(factry);
+            writer.write(List.of(point("Tank/Temp", 1.0)));
+
+            writer.clearRefusals();
+
+            assertFalse(writer.refusalLog().isReported("default/Tank/Temp"));
+        }
     }
 }
