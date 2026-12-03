@@ -23,8 +23,13 @@ import io.factry.historian.proto.Points;
 import io.factry.historian.proto.QueryTimeseriesRequest;
 import io.factry.historian.proto.QueryTimeseriesResponse;
 import io.factry.historian.proto.RegisterCollectorSchema;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
@@ -35,7 +40,6 @@ import io.grpc.stub.MetadataUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.net.ssl.SSLException;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
@@ -61,22 +65,83 @@ public class FactryGrpcClient {
 
     private static final long WRITE_DEADLINE_SECONDS = ModuleProperties.getWriteDeadlineSeconds();
     private static final String CA_CERT_RESOURCE = "factry-historian-ca.crt";
+    private static final String FRAME_LOGGER = "io.grpc.netty.shaded.io.grpc.netty.NettyClientHandler";
+    /** The only name in Factry's built-in certificate (besides historian.factry.dev). */
+    static final String FACTRY_CERTIFICATE_NAME = "historian.factry.local";
 
     /**
      * Guards channel/stub access during reconfiguration.
      * gRPC calls take the read lock (concurrent), reconfigure takes the write lock (exclusive).
      */
     private final ReadWriteLock channelLock = new ReentrantReadWriteLock();
+    /** The CA of Factry's built-in certificate; another one in tests. */
+    private final List<X509Certificate> factryCa;
+    /** The token says Factry serves its built-in certificate; read when the channel is built. */
+    private volatile boolean factryCertificate;
 
     private volatile ManagedChannel channel;
     private volatile HistorianGrpc.HistorianBlockingStub blockingStub;
     private volatile boolean connected = true;
 
+    /** Plain text ({@code useTls} false) only for a Factry whose gRPC TLS is turned off. */
     public FactryGrpcClient(String host, int port, String collectorUUID, String token,
                             boolean useTls, boolean skipTlsVerification, String customCaCert) {
+        this(host, port, collectorUUID, token, useTls, skipTlsVerification, customCaCert, false);
+    }
+
+    /**
+     * @param factryCertificate the token says Factry uses its built-in certificate
+     *                          ({@code use-self-signed-certificate}); then, without a custom CA,
+     *                          the certificate passes the normal check (system CAs, the host) or
+     *                          Factry's CA with the name {@value #FACTRY_CERTIFICATE_NAME}, see
+     *                          {@link FactryOrSystemTrustManager}
+     */
+    public FactryGrpcClient(String host, int port, String collectorUUID, String token,
+                            boolean useTls, boolean skipTlsVerification, String customCaCert,
+                            boolean factryCertificate) {
+        this(host, port, collectorUUID, token, useTls, skipTlsVerification, customCaCert, factryCertificate,
+                bundledFactryCa());
+    }
+
+    FactryGrpcClient(String host, int port, String collectorUUID, String token,
+                     boolean useTls, boolean skipTlsVerification, String customCaCert,
+                     boolean factryCertificate, List<X509Certificate> factryCa) {
+        this.factryCa = factryCa;
+        this.factryCertificate = factryCertificate;
+        keepTokenOutOfFrameLog();
         buildChannel(host, port, collectorUUID, token, useTls, skipTlsVerification, customCaCert);
         logger.info("gRPC client created ({}), target={}:{}, collectorUUID={}",
-                tlsLabel(useTls, skipTlsVerification), host, port, collectorUUID);
+                tlsLabel(useTls, skipTlsVerification, customCaCert, factryCertificate), host, port, collectorUUID);
+    }
+
+    /**
+     * Factry's own root CA ("FACTRY BVBA CA", valid to 2041), bundled as {@value #CA_CERT_RESOURCE}.
+     * It signs the certificate every Factry Historian serves when it uses its built-in one. That
+     * certificate and its private key are inside every Factry server binary, so checking it shows
+     * the server is a Factry with the built-in certificate, not that it is yours. It still stops a
+     * man in the middle that offers any other certificate, which skipping the check does not.
+     */
+    static List<X509Certificate> bundledFactryCa() {
+        try (InputStream in = FactryGrpcClient.class.getClassLoader().getResourceAsStream(CA_CERT_RESOURCE)) {
+            if (in == null) {
+                throw new IllegalStateException("Factry CA certificate '" + CA_CERT_RESOURCE + "' missing from the module");
+            }
+            return parseCaCertificates(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("Cannot read Factry CA certificate '" + CA_CERT_RESOURCE + "'", e);
+        }
+    }
+
+    /**
+     * Netty's HTTP/2 frame logger writes every request header at DEBUG, the collector token
+     * included. Giving it its own INFO level stops a broad io.grpc or root DEBUG from reaching it.
+     * A level an admin set on this exact logger is kept: then the frames are wanted.
+     */
+    static void keepTokenOutOfFrameLog() {
+        if (LoggerFactory.getLogger(FRAME_LOGGER) instanceof ch.qos.logback.classic.Logger frameLogger
+                && frameLogger.getLevel() == null) {
+            frameLogger.setLevel(ch.qos.logback.classic.Level.INFO);
+        }
     }
 
     public CreatePointsReply createPoints(Points points) {
@@ -118,6 +183,32 @@ public class FactryGrpcClient {
         channelLock.readLock().lock();
         try {
             return blockingStub.getMeasurementsByFilter(request);
+        } finally {
+            channelLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Same call as {@link #getMeasurementsByFilter}, bounded by the write deadline. For the small
+     * single-name lookups on the store-and-forward path, so a Factry that accepts the connection
+     * but never answers cannot block the write. Not for the full cache refresh, which pages
+     * through every measurement and can take longer.
+     */
+    public Measurements getMeasurementsByFilterWithDeadline(GetMeasurementsByFilterRequest request) {
+        logger.debug("Sending GetMeasurementsByFilter with deadline");
+        channelLock.readLock().lock();
+        try {
+            Measurements reply = blockingStub
+                    .withDeadlineAfter(WRITE_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getMeasurementsByFilter(request);
+            connected = true;
+            return reply;
+        } catch (StatusRuntimeException e) {
+            Status.Code code = e.getStatus().getCode();
+            if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED) {
+                connected = false;
+            }
+            throw e;
         } finally {
             channelLock.readLock().unlock();
         }
@@ -214,6 +305,18 @@ public class FactryGrpcClient {
     }
 
     /**
+     * {@link #reconfigure(String, int, String, String, boolean, boolean, String)} for a Factry that,
+     * as the token says, does or does not serve its built-in certificate.
+     */
+    public void reconfigure(String host, int port, String collectorUUID, String token,
+                            boolean useTls, boolean skipTlsVerification, String customCaCert,
+                            boolean factryCertificate) {
+        // Read by buildChannel; the provider makes one reconfigure at a time.
+        this.factryCertificate = factryCertificate;
+        reconfigure(host, port, collectorUUID, token, useTls, skipTlsVerification, customCaCert);
+    }
+
+    /**
      * Reconfigure the client with new connection settings. Shuts down the old
      * gRPC channel and creates a new one.
      */
@@ -235,31 +338,14 @@ public class FactryGrpcClient {
                               boolean useTls, boolean skipTlsVerification, String customCaCert) {
         if (useTls) {
             try {
-                var sslBuilder = GrpcSslContexts.forClient();
-                if (skipTlsVerification) {
-                    sslBuilder.trustManager(InsecureTrustManagerFactory.INSTANCE);
-                } else {
-                    // Trust the system/public CAs AND the bundled Factry CA, plus any custom CA
-                    // the user supplied per-profile. This lets publicly-signed (e.g. Let's Encrypt),
-                    // Factry-signed, and internal/enterprise-CA or self-signed certificates all
-                    // verify without having to disable verification entirely.
-                    try (InputStream caCert = getClass().getClassLoader().getResourceAsStream(CA_CERT_RESOURCE)) {
-                        if (caCert == null) {
-                            logger.warn("Bundled CA certificate '{}' not found; using system CAs only", CA_CERT_RESOURCE);
-                        }
-                        boolean hasCustomCa = customCaCert != null && !customCaCert.isBlank();
-                        logger.info("TLS verification using system CAs plus bundled Factry CA{}",
-                                hasCustomCa ? " plus a custom CA certificate" : "");
-                        sslBuilder.trustManager(buildCombinedTrustManagerFactory(caCert, customCaCert));
-                    } catch (Exception e) {
-                        logger.warn("Failed to build combined trust store ({}), using the system default trust store",
-                                e.getMessage());
-                    }
-                }
+                var sslBuilder = GrpcSslContexts.forClient()
+                        .trustManager(trustManager(skipTlsVerification, customCaCert, factryCertificate, factryCa));
                 this.channel = NettyChannelBuilder.forAddress(host, port)
                         .sslContext(sslBuilder.build())
                         .build();
-            } catch (SSLException e) {
+            } catch (IllegalArgumentException e) {
+                throw e;
+            } catch (Exception e) {
                 throw new RuntimeException("Failed to create TLS-enabled gRPC channel", e);
             }
         } else {
@@ -273,26 +359,56 @@ public class FactryGrpcClient {
         headers.put(AUTHORIZATION_KEY, "Bearer " + token);
 
         this.blockingStub = HistorianGrpc.newBlockingStub(channel)
-                .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
+                .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers), FRAME_LOG_GUARD);
     }
 
     /**
-     * Build a TrustManagerFactory that trusts the JVM's default (system/public) CAs plus the
-     * bundled Factry CA. Convenience overload with no user-supplied custom CA.
+     * The one trust decision for a TLS connection to Factry: none with Skip TLS Verification; the
+     * system CAs plus a custom CA against the host; with the token's built-in-certificate claim,
+     * {@link FactryOrSystemTrustManager}; else the system CAs against the host. Always an
+     * {@link javax.net.ssl.X509ExtendedTrustManager} except for Skip, so the TLS engine leaves the
+     * host name check to it.
      */
-    static TrustManagerFactory buildCombinedTrustManagerFactory(InputStream extraCaCerts) throws Exception {
-        return buildCombinedTrustManagerFactory(extraCaCerts, null);
+    static X509TrustManager trustManager(boolean skipTlsVerification, String customCaCert,
+                                         boolean factryCertificate, List<X509Certificate> factryCa) throws Exception {
+        if (skipTlsVerification) {
+            return (X509TrustManager) InsecureTrustManagerFactory.INSTANCE.getTrustManagers()[0];
+        }
+        if (hasCustomCa(customCaCert) || !factryCertificate) {
+            // A custom CA means Factry, or a proxy in front of it, has a certificate of its own,
+            // so it is checked against the host the client connects to.
+            for (TrustManager tm : buildCombinedTrustManagerFactory(null, customCaCert).getTrustManagers()) {
+                if (tm instanceof X509TrustManager x509) {
+                    return x509;
+                }
+            }
+            throw new IllegalStateException("no X509TrustManager");
+        }
+        return new FactryOrSystemTrustManager(factryCa);
     }
+
+    /**
+     * Checks the frame logger before every call: a logback reload (a scan, or levels reset on the
+     * Logs page) clears its level, and the next call would log the token again.
+     */
+    private static final ClientInterceptor FRAME_LOG_GUARD = new ClientInterceptor() {
+        @Override
+        public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+                MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+            keepTokenOutOfFrameLog();
+            return next.newCall(method, callOptions);
+        }
+    };
 
     /**
      * Build a TrustManagerFactory that trusts the JVM's default (system/public) CAs, the given
-     * bundled CA certificate(s), and any user-supplied custom CA certificate(s) in PEM form.
+     * extra CA certificate(s), and any user-supplied custom CA certificate(s) in PEM form.
      * This lets the module verify servers using a publicly-signed certificate (e.g. Let's
-     * Encrypt), a Factry-signed one, or one issued by a customer's internal/enterprise CA (or a
-     * self-signed certificate pasted directly), without having to turn off verification.
+     * Encrypt), or one issued by a customer's internal/enterprise CA (or a self-signed
+     * certificate pasted directly), without having to turn off verification.
      *
      * <p>Trust is purely additive: the custom CA is added alongside, never in place of, the
-     * system and bundled CAs. If {@code extraCaCerts} is null only the system CAs and any custom
+     * system CAs. If {@code extraCaCerts} is null only the system CAs and any custom
      * CA are trusted; if {@code customCaCertPem} is null/blank no custom CA is added.
      *
      * @throws IllegalArgumentException if {@code customCaCertPem} is non-blank but not valid PEM
@@ -315,7 +431,7 @@ public class FactryGrpcClient {
             }
         }
 
-        // 2. Extra (bundled Factry) CA certificate(s).
+        // 2. Extra CA certificate(s).
         if (extraCaCerts != null) {
             CertificateFactory cf = CertificateFactory.getInstance("X.509");
             for (Certificate cert : cf.generateCertificates(extraCaCerts)) {
@@ -368,6 +484,79 @@ public class FactryGrpcClient {
         return skipTlsVerification ? "TLS (insecure)" : "TLS";
     }
 
+    private static boolean hasCustomCa(String customCaCert) {
+        return customCaCert != null && !customCaCert.isBlank();
+    }
+
+    /** Which certificate check the client makes, for the log. */
+    static String tlsLabel(boolean useTls, boolean skipTlsVerification, String customCaCert,
+                           boolean factryCertificate) {
+        if (!useTls) return "plaintext, the collector token is sent unencrypted";
+        if (skipTlsVerification) return "TLS, certificate not checked";
+        if (hasCustomCa(customCaCert)) return "TLS, certificate checked against the system CAs and the custom CA";
+        if (factryCertificate) return "TLS, certificate checked against the system CAs, or as Factry's built-in"
+                + " certificate (the same on every Factry) against Factry's CA as " + FACTRY_CERTIFICATE_NAME;
+        return "TLS, certificate checked against the system CAs";
+    }
+
+    /**
+     * What to change when the connection check fails on TLS, from the cause gRPC reports, or empty.
+     * Ends without a space; starts with one when not empty.
+     *
+     * @param tls               whether the client used TLS
+     * @param factryCertificate the token says Factry serves its built-in certificate, which makes
+     *                          the client use TLS whatever Plain Text says
+     */
+    static String tlsHint(Status status, boolean tls, boolean factryCertificate) {
+        String causes = causes(status);
+        if (causes.contains("not an SSL/TLS record") || causes.contains("NotSslRecordException")) {
+            if (factryCertificate) {
+                return " The server does not answer with TLS, but the token says Factry serves its built-in"
+                        + " certificate, so the module uses TLS. If Factry's gRPC TLS was turned off after the token"
+                        + " was made, make a new collector token. Otherwise check Host Override and Port Override, or"
+                        + " the grpc-port in the token.";
+            }
+            return " The server does not answer with TLS. Check Host Override and Port Override, or the grpc-port in"
+                    + " the token. If Factry's gRPC TLS is turned off (USE_SELF_SIGNED_CERTIFICATE=false) and nothing in"
+                    + " between ends TLS, turn on Plain Text (No TLS) if it is off, and turn off Skip TLS Verification"
+                    + " and clear Custom CA Certificate, which use TLS.";
+        }
+        // A plain text client against a TLS port gets only this; so does any dropped connection, so
+        // it is a hint only when the client did not use TLS.
+        if (!tls && causes.contains("Network closed for unknown reason")) {
+            return " Plain Text (No TLS) is on. If Factry, or a proxy in front of it, expects TLS, turn it off.";
+        }
+        if (causes.contains("signed by Factry's CA")) {
+            return " The certificate is signed by Factry's CA but is not Factry's built-in certificate, which names"
+                    + " only " + FACTRY_CERTIFICATE_NAME + " (the host the module connects to does not matter for"
+                    + " it). Check what serves this host and port.";
+        }
+        if (causes.contains("No subject alternative") || causes.contains("No name matching")) {
+            return " Factry's certificate does not name the host the module connects to. Set Host Override to a"
+                    + " name in the certificate, or give Factry a certificate for this host. If Custom CA"
+                    + " Certificate holds Factry's own CA, clear it: Factry's built-in certificate is checked"
+                    + " without it.";
+        }
+        if (causes.contains("CertificateExpiredException") || causes.contains("CertificateNotYetValidException")
+                || causes.contains("validity check failed")) {
+            return " Factry's certificate has expired or is not valid yet. Renew the certificate of Factry (or of"
+                    + " the proxy in front of it), and check the gateway's clock.";
+        }
+        if (causes.contains("PKIX path building failed") || causes.contains("unable to find valid certification path")) {
+            return " Factry's certificate is not signed by a CA the module trusts. If Factry, or a proxy in front"
+                    + " of it, has a certificate of its own, paste the CA that signed it in Custom CA Certificate.";
+        }
+        return "";
+    }
+
+    private static String causes(Status status) {
+        StringBuilder sb = new StringBuilder(String.valueOf(status.getDescription()));
+        for (Throwable t = status.getCause(); t != null && sb.length() < 10_000; t = t.getCause()) {
+            sb.append(' ').append(t.getClass().getName()).append(": ").append(t.getMessage());
+        }
+        return sb.toString();
+    }
+
     public void shutdown() {
         channelLock.writeLock().lock();
         try {
@@ -396,6 +585,15 @@ public class FactryGrpcClient {
         return channel.isShutdown();
     }
 
+    /** Whether {@code e} says Factry could not be reached in time: UNAVAILABLE or DEADLINE_EXCEEDED. */
+    static boolean isConnectionError(Throwable e) {
+        if (!(e instanceof StatusRuntimeException)) {
+            return false;
+        }
+        Status.Code code = ((StatusRuntimeException) e).getStatus().getCode();
+        return code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED;
+    }
+
     public boolean isConnected() {
         return connected;
     }
@@ -410,18 +608,36 @@ public class FactryGrpcClient {
      * @return true if the server responds
      */
     public boolean testConnection() {
+        return checkConnection().isOk();
+    }
+
+    /**
+     * {@link #testConnection()}, with Factry's answer: OK, or why not (unreachable, a refused
+     * token, a deleted collector), for the profile status.
+     */
+    public Status checkConnection() {
         channelLock.readLock().lock();
         try {
             blockingStub.withDeadlineAfter(5, TimeUnit.SECONDS)
                     .getMeasurements(MeasurementRequest.newBuilder().build());
             connected = true;
-            return true;
+            return Status.OK;
         } catch (Exception e) {
             connected = false;
             logger.debug("Connection test failed: {}", e.getMessage());
-            return false;
+            return Status.fromThrowable(e);
         } finally {
             channelLock.readLock().unlock();
         }
+    }
+
+    /**
+     * Whether Factry says the collector of the token was deleted. Factry v8.2.3 answers every
+     * call with NOT_FOUND "collector is deleted" then; there is no distinct code for it.
+     */
+    static boolean isCollectorDeleted(Status status) {
+        return status.getCode() == Status.Code.NOT_FOUND
+                && status.getDescription() != null
+                && status.getDescription().contains("collector is deleted");
     }
 }
