@@ -240,7 +240,10 @@ Implements `HistoricalNode` — the Ignition SDK's representation of a browsable
 - `"number"` → `DataType.Float8`
 - `"string"` → `DataType.String`
 - a `number` measurement whose `ignitionDataType` is `DateTime` (from the tag's metadata, else the measurement setting) → `DataType.DateTime`. Factry keeps the dates as epoch milliseconds; Ignition turns them into `java.util.Date` by the column type, raw and aggregated. LastValue, Minimum, Maximum, MinMax, Average and SimpleAverage of such a tag are Dates and Count is a number; Sum, Range, Variance and StdDev read null with `Bad_Unsupported` on every row. Measurements created before the setting existed read back as numbers until it is added in Factry (`PUT /api/measurements/{uuid}` with the measurement's other fields unchanged; the bulk `PATCH` refuses it).
+- An array element path `Arr[i]` gets a node of its own: the measurement `Arr` (data type `[]number`, `[]string`, `[]boolean`), element `i`, the element's type (a `DateTimeArray` element is a DateTime), and a node id that includes the index. A measurement whose own name is `Arr[i]` still wins. The base path `Arr` of an array measurement resolves too, but reads as unsupported (see the query engine).
 - A Count of a tag that is not a number (String, DateTime) gets a number column (`CountAsNumber`): Ignition types a Count column after the tag, so it would otherwise return the text `"600"` or a Date in 1970.
+
+- An array element path `Arr[i]` gets a node of its own: measurement `Arr` (`[]number`, `[]string`, `[]boolean`), element `i`, the element's type (a `DateTimeArray` element is a DateTime), and a node id that includes the index. Its Deadband Style is Discrete, as the module holds an element's value. A measurement whose own name is `Arr[i]` still wins.
 
 It also carries the tag's Ignition data type and Deadband Style, when known, to pick how empty buckets are filled (`derivedFill`, see **Fill per Deadband Style** under `FactryQueryEngine.java`).
 
@@ -289,8 +292,8 @@ Extends `AbstractStorageEngine`. Receives data points from Ignition's tag system
 Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 
 **`doQueryRaw(options, processor)`**:
-1. Maps each `RawQueryKey` to stored tag path → measurement UUID (via `lookupUUID`)
-2. `lookupUUID` checks cache, then refreshes from Factry on miss
+1. Maps each `RawQueryKey` to the measurement UUID of the node `mapKeysToNodes` resolved (the cache, refreshed from Factry on a miss)
+2. Several keys can read one measurement: Ignition historizes the elements `Arr[0]`, `Arr[1]`, ... of an array tag as paths of their own, and `PointWriter` stores them as one list per row in measurement `Arr`. Each element key gets its element of every row (a row too short for it gives a Bad point without a value) and counts as a pen for `returnSize` and `query.raw.max.points`. The base path `Arr` reads null with `Bad_Unsupported`: a whole list has no place in one column
 3. Builds `QueryTimeseriesRequest` with measurement UUIDs and time range, grouped by status, and reads it in pages of `limit`/`offset` (Factry applies both per series), halving the page when an answer is too large. With `returnSize`, pages stop at the first `returnSize` points. The read fails when the range holds more than `query.raw.max.points` points, or when a page starts before the previous one ended (a Factry that ignores `offset`): part of a range would show as a flat line, since Ignition repeats a pen's last value as Good
 4. Adds per pen the last sample before the start and the first at or after the end, at their own times and qualities, as Ignition's Core Historian adds seed values, so a tag stored on change has a value at the start of a trend. Two requests for all pens, which count towards `query.raw.max.points`. Left out with `NO_BOUND_VALUES`, or with `NO_SEED_VALUES` unless `YES_BOUND_VALUES` is set. Ignition 8.3.6 sets `NO_SEED_VALUES` on every raw read through `queryTagHistory` and `queryRawPoints`, so there they come only with `includeBoundingValues=True`; 8.3.0 to 8.3.5 return them by default
    - Factry refusing these reads returns the range without them; Factry unreachable fails the read. A sample exactly at the end comes back once (Factry's end is exclusive). The read before the start scans from epoch 0, so on a large database it can be the slowest request
@@ -302,6 +305,7 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 **`doQueryAggregated(options, processor)`**:
 - Same pattern but adds aggregation function and interval to the request
 - A pen Factry refuses on its own reads null with `Bad_Failure` on every row, and the other pens keep their data. Ignition shows `onKeyFailure` after its processor is initialized as `Bad_NotFound`, so `HeldInit` initializes it only after every pen is read, with each failed pen's quality in the context, as `mapKeysToNodes` does for an unknown tag. It holds the points until then. A String tag has only LastValue and Count (Factry 8.2.3 refuses the others); the rest read `Bad_Unsupported` the same way
+- An array element has only LastValue and Count: Factry 8.2.3 aggregates an array measurement only with `first`, `last` and `count` (checked live), so the others read `Bad_Unsupported` without asking Factry. LastValue takes element `i` of the last list and holds through empty buckets, also for a Float array; Count counts stored rows, written whenever any element changes. The base path `Arr` reads `Bad_Unsupported` for every aggregate
 - When Factry itself cannot be read (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `UNAUTHENTICATED`, `CANCELLED`), the read fails as a whole at the first pen, instead of waiting for the same timeout on every pen. Other errors, such as `UNKNOWN` while Factry's database is down, still mark each pen `Bad_Failure`: with `FillMode.DERIVED` each pen is its own query, in one loop that the first error ends
 - Supports 11 aggregation types mapped to Factry function names:
 

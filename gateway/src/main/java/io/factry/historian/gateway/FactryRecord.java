@@ -12,6 +12,9 @@ import java.util.UUID;
 
 public class FactryRecord implements HistoricalNode {
     private final UUID nodeId;
+    private final String measurementUUID;
+    private final int element;
+    private final boolean array;
     private final QualifiedPath source;
     private final DataType dataType;
     private final Instant createdTime;
@@ -19,17 +22,28 @@ public class FactryRecord implements HistoricalNode {
     private final InterpolationMode deadbandStyle;
 
     public FactryRecord(String measurementUUID, QualifiedPath source, String factryDataType, Instant createdTime) {
-        this(measurementUUID, source, factryDataType, null, null, createdTime);
+        this(measurementUUID, -1, source, factryDataType, null, null, createdTime);
     }
 
     /**
+     * @param element          for one element of an array measurement ({@code Arr[2]}), its index;
+     *                         -1 for a node that reads the measurement's own values. Ignition
+     *                         historizes each element as its own path, PointWriter stores them all
+     *                         in the measurement {@code Arr}.
+     * @param factryDataType   the measurement's data type, or for an element the element's type
+     *                         ("number" for a "[]number" measurement)
      * @param ignitionDataType the tag's Ignition data type, from the metadata or the measurement,
      *                         or null; it picks the fill, and DateTime makes the values Dates
      * @param deadbandStyle    the tag's History Deadband Style (an InterpolationMode name), or null
      */
-    public FactryRecord(String measurementUUID, QualifiedPath source, String factryDataType,
+    public FactryRecord(String measurementUUID, int element, QualifiedPath source, String factryDataType,
                         String ignitionDataType, String deadbandStyle, Instant createdTime) {
-        this.nodeId = UUID.nameUUIDFromBytes(measurementUUID.getBytes());
+        // Elements share a measurement, so the index is part of the node id to keep it unique.
+        String id = element >= 0 ? measurementUUID + "[" + element + "]" : measurementUUID;
+        this.nodeId = UUID.nameUUIDFromBytes(id.getBytes());
+        this.measurementUUID = measurementUUID;
+        this.element = element;
+        this.array = element < 0 && factryDataType != null && factryDataType.startsWith("[]");
         this.source = source;
         // Factry keeps a DateTime tag's values as epoch milliseconds in a number measurement.
         this.dataType = "DateTime".equals(ignitionDataType) ? DataType.DateTime : toIgnitionDataType(factryDataType);
@@ -56,9 +70,14 @@ public class FactryRecord implements HistoricalNode {
      * else the Deadband Style decides, and Auto or an unknown style goes by the tag's Ignition
      * type: a Float (or Float array) is analog. With neither known (another collector's
      * measurement, an asset property, a measurement older than the settings) the tag holds, as
-     * before: only a tag known to be analog is drawn as a line.
+     * before: only a tag known to be analog is drawn as a line. An array element always holds.
      */
     public FillMode derivedFill() {
+        // An array element holds: a line would need its element of every stored list at the
+        // bucket edges, which the engine does not read.
+        if (element >= 0) {
+            return FillMode.PREV;
+        }
         // Not a number: the SQL historian never interpolates one (createInterpolator), whatever
         // its Deadband Style.
         if (dataType == DataType.Boolean || dataType == DataType.String || dataType == DataType.DateTime
@@ -84,6 +103,21 @@ public class FactryRecord implements HistoricalNode {
             return Optional.empty();
         }
         return Optional.of(derivedFill() == FillMode.LINEAR ? InterpolationMode.Analog : InterpolationMode.Discrete);
+    }
+
+    /** The Factry UUID this node reads from. */
+    public String measurementUUID() {
+        return measurementUUID;
+    }
+
+    /** The array element this node reads, or -1 when it reads the measurement's own values. */
+    public int element() {
+        return element;
+    }
+
+    /** True for the base path of an array measurement, whose values are whole lists. */
+    public boolean isArray() {
+        return array;
     }
 
     @Override
