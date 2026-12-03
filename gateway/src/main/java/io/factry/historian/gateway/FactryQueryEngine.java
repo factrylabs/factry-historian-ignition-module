@@ -61,6 +61,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 public class FactryQueryEngine extends AbstractQueryEngine {
@@ -657,73 +658,76 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     }
 
     /**
-     * Ignition's "Average": Factry's twa over the Good samples (see {@link #aggregateRequest}),
-     * up to now, with a point for every bucket. Ignition fills a bucket without one with a
-     * neighbouring value marked Good, so the buckets before the first Good sample and after now
-     * get a Bad point without a value instead. An analog tag's buckets without samples get the
-     * average of the line through them ({@link #fillLinear}).
+     * Limits on the raw samples one Average pen may read (see {@link GoodTimeAverage}). A sample
+     * is about 25 bytes on the wire, so 50,000 per request stays far below the 4 MiB gRPC
+     * message limit, and 200,000 per pen (about 5 MB over at most 10 requests) keeps a trend
+     * refresh quick. Buckets beyond this get Factry's twa over the Good samples instead. One-sample
+     * reads find the status at a bucket start after a bucket that was not read: one per raw
+     * request when needed, and up to 10 for buckets outside a request.
+     */
+    static final GoodTimeAverage.Budget RAW_BUDGET = new GoodTimeAverage.Budget(50_000, 200_000, 10,
+            FactryQueryEngine.SAMPLE_BEFORE_READS_PER_PEN);
+
+    /**
+     * Ignition's "Average" over Good time only (see {@link GoodTimeAverage}). Factry's twa gives
+     * the buckets that are Good throughout; a per-status {@code last} aggregate and the sample
+     * before the range tell which buckets that is. Only buckets where the status changes are
+     * fetched raw, within {@link #RAW_BUDGET}. Buckets that are not Good throughout get a Bad
+     * point without a value, so they show as a gap.
      */
     private int queryTimeWeightedAverage(
             String uuid, QualifiedPath source, AggregatedQueryKey key, String period, long periodMs,
             boolean linear, AggregatedQueryOptions options, AggregatedPointProcessor processor) {
+
         long startMs = options.getTimeRange().get().startTime().toEpochMilli();
         long rangeEndMs = options.getTimeRange().get().endTime().toEpochMilli();
-        // Stop at now. Fill "previous" would carry the last value into the buckets after now,
-        // while Ignition's own Average has none there. Factry weights the last bucket up to the
-        // query end, so the current bucket counts up to now.
-        long endMs = Math.min(rangeEndMs, now.getAsLong());
-        Map<Long, Object> values = new HashMap<>();
-        if (endMs > startMs) {
-            QueryTimeseriesResponse reply = grpcClient.queryTimeseries(withRange(
-                    aggregateRequest(uuid, TIME_WEIGHTED_AVERAGE, period), startMs, endMs).build());
-            for (Series series : reply.getSeriesList()) {
-                for (SeriesPoint pt : series.getDataPointsList()) {
-                    Object value = protoValueToJava(pt.getValue());
-                    if (value instanceof Double d && Double.isFinite(d)) {
-                        values.put(pt.getTimestamp(), value);
-                    }
-                }
-            }
-        }
+        Set<Long> withSamples = new HashSet<>();
+        AtomicReference<List<BucketFill.Sample>> before = new AtomicReference<>();
+        Map<Long, GoodTimeAverage.Result> values =
+                timeWeightedAverage(uuid, period, periodMs, startMs, rangeEndMs, withSamples, before);
+
         List<Long> starts = new ArrayList<>();
         for (long b = startMs; b < rangeEndMs; b += periodMs) {
             starts.add(b);
         }
-        Object[] column = new Object[starts.size()];
-        for (int i = 0; i < column.length; i++) {
-            column[i] = starts.get(i) < endMs ? values.get(starts.get(i)) : null;
+        Object[] linearValues = new Object[starts.size()];
+        boolean[] empty = new boolean[starts.size()];
+        for (int i = 0; i < starts.size(); i++) {
+            GoodTimeAverage.Result r = values.getOrDefault(starts.get(i), GoodTimeAverage.Result.BAD);
+            linearValues[i] = r.isBad() ? null : r.value();
+            empty[i] = !r.isBad() && !withSamples.contains(starts.get(i));
         }
-        if (linear && endMs > startMs) {
+        if (linear) {
             // Factry's twa holds the last value through buckets without samples; an analog tag
             // gets the straight line between its samples instead. The average of a line over a
             // bucket is its value at the middle of the part averaged: up to the range end or now.
-            Set<Long> withSamples = new HashSet<>();
-            for (Series series : grpcClient.queryTimeseries(withRange(
-                    bucketStatusRequest(uuid, period), startMs, endMs).build()).getSeriesList()) {
-                for (SeriesPoint pt : series.getDataPointsList()) {
-                    withSamples.add(pt.getTimestamp());
-                }
-            }
-            long[] at = new long[column.length];
-            boolean[] empty = new boolean[column.length];
-            for (int i = 0; i < column.length; i++) {
+            long endMs = Math.min(rangeEndMs, now.getAsLong());
+            long[] at = new long[starts.size()];
+            for (int i = 0; i < at.length; i++) {
                 long b = starts.get(i);
                 at[i] = b + (Math.min(b + periodMs, endMs) - b) / 2;
-                empty[i] = column[i] != null && !withSamples.contains(b);
             }
-            fillLinear(uuid, at, empty, startMs, rangeEndMs, periodMs, null, new Object[][]{column});
+            fillLinear(uuid, at, empty, startMs, rangeEndMs, periodMs, before.get(), new Object[][]{linearValues});
         }
+
+        // Every bucket gets a point. Ignition fills a bucket without one with a neighbouring
+        // value marked Good (checked through its own query path), so a bucket left out would
+        // read as a held Good value: in an outage, before the first sample and after now. A
+        // bucket without Good time is a Bad point instead, which the Power Chart draws as a gap.
         int count = 0;
-        for (int i = 0; i < column.length; i++) {
+        for (int i = 0; i < starts.size(); i++) {
             long b = starts.get(i);
-            Object value = column[i];
+            GoodTimeAverage.Result r = values.getOrDefault(b, GoodTimeAverage.Result.BAD);
             processor.onPointAvailable(key,
                     AggregatedDataPoint.<Object, AggregationType>builder(source, key.aggregationType())
                             // A Bad bucket has no value. Not NaN: the Power Chart streams history
                             // as strict JSON, which throws at a NaN and cuts the response off. A
                             // null reads as 0.0 in a Float column, but its quality stays Bad.
-                            .value(value)
-                            .quality(value == null ? QualityCode.Bad : QualityCode.Good)
+                            .value(r.isBad() ? null : linearValues[i])
+                            // A fallback is Good too: the Power Chart drops points that are not
+                            // Good, and the twa over Good samples bridges Bad time inside the
+                            // bucket, as Ignition's own average does there.
+                            .quality(r.isBad() ? QualityCode.Bad : QualityCode.Good)
                             .timestamp(Instant.ofEpochMilli(b))
                             .build());
             count++;
@@ -731,8 +735,129 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         return count;
     }
 
+    /** The average per bucket start; buckets without Good time are Bad or absent. */
+    private Map<Long, GoodTimeAverage.Result> timeWeightedAverage(
+            String uuid, String period, long periodMs, long startMs, long rangeEndMs,
+            Set<Long> withSamples, AtomicReference<List<BucketFill.Sample>> before) {
+        // Stop at now. Fill "previous" would carry the last value into future buckets and weight
+        // it up to the bucket end, while Ignition's own Average has no value after now (its
+        // interpolator returns nothing past the current time). Factry weights the last bucket
+        // up to the query end, so clamping the end is enough; the buckets after now are Bad.
+        long endMs = Math.min(rangeEndMs, now.getAsLong());
+        if (endMs <= startMs) {
+            return Map.of();
+        }
+
+        Map<Long, Double> twa = new LinkedHashMap<>();
+        for (Series series : grpcClient.queryTimeseries(withRange(
+                aggregateRequest(uuid, TIME_WEIGHTED_AVERAGE, period), startMs, endMs).build()).getSeriesList()) {
+            for (SeriesPoint pt : series.getDataPointsList()) {
+                twa.put(pt.getTimestamp(), toDouble(pt.getValue()));
+            }
+        }
+        if (twa.isEmpty()) {
+            return Map.of();
+        }
+
+        Map<Long, GoodTimeAverage.BucketStatus> statuses = new HashMap<>();
+        for (Series series : grpcClient.queryTimeseries(withRange(
+                bucketStatusRequest(uuid, period), startMs, endMs).build()).getSeriesList()) {
+            boolean good = isGoodStatus(seriesStatus(series));
+            for (SeriesPoint pt : series.getDataPointsList()) {
+                statuses.computeIfAbsent(pt.getTimestamp(), t -> new GoodTimeAverage.BucketStatus())
+                        .add(good, toDouble(pt.getValue()));
+            }
+        }
+        withSamples.addAll(statuses.keySet());
+
+        GoodTimeAverage.Sample seed = sampleBefore(uuid, startMs);
+        // Read once: the line through the first empty buckets starts here too.
+        before.set(seed == null ? List.of() : List.of(new BucketFill.Sample(seed.ts(), seed.value(), seed.good())));
+
+        GoodTimeAverage.Source factry = new GoodTimeAverage.Source() {
+            @Override
+            public Map<Long, Long> counts() {
+                Map<Long, Long> counts = new HashMap<>();
+                for (Series series : grpcClient.queryTimeseries(withRange(
+                        perStatusRequest(uuid, "count", period), startMs, endMs).build()).getSeriesList()) {
+                    for (SeriesPoint pt : series.getDataPointsList()) {
+                        counts.merge(pt.getTimestamp(), (long) pt.getValue().getNumberValue(), Long::sum);
+                    }
+                }
+                return counts;
+            }
+
+            @Override
+            public GoodTimeAverage.Sample before(long ts) {
+                return sampleBefore(uuid, ts);
+            }
+
+            @Override
+            public List<GoodTimeAverage.Sample> raw(long from, long to) {
+                return samples(grpcClient.queryTimeseries(withRange(
+                        QueryTimeseriesRequest.newBuilder().addMeasurementUUIDs(uuid).addGroupBy("status"),
+                        from, to).build()));
+            }
+
+            @Override
+            public Map<Long, Double> fallback() {
+                Map<Long, Double> values = new HashMap<>();
+                for (Series series : grpcClient.queryTimeseries(withRange(
+                        goodOnlyTwaRequest(uuid, period), startMs, endMs).build()).getSeriesList()) {
+                    for (SeriesPoint pt : series.getDataPointsList()) {
+                        values.put(pt.getTimestamp(), toDouble(pt.getValue()));
+                    }
+                }
+                return values;
+            }
+        };
+
+        return GoodTimeAverage.compute(twa, statuses, seed, periodMs, endMs, RAW_BUDGET, factry);
+    }
+
     private static QueryTimeseriesRequest.Builder withRange(QueryTimeseriesRequest.Builder b, long startMs, long endMs) {
         return b.setStart(Timestamps.fromMillis(startMs)).setEnd(Timestamps.fromMillis(endMs));
+    }
+
+    /**
+     * twa over the samples whose status is exactly "Good", for buckets the raw budget does not
+     * cover. It leaves Bad values out but holds the last Good value through Bad time, and the
+     * exact match misses Good sub-statuses. That is still closer than the unfiltered twa (which
+     * averages Bad values in) and costs one request for the whole range.
+     */
+    static QueryTimeseriesRequest.Builder goodOnlyTwaRequest(String uuid, String period) {
+        return aggregateRequest(uuid, TIME_WEIGHTED_AVERAGE, period)
+                .setTags(com.google.protobuf.Struct.newBuilder()
+                        .putFields("status", com.google.protobuf.Value.newBuilder().setStringValue("Good").build()));
+    }
+
+    /** The last sample before {@code ts}, of any status, or null when there is none. */
+    private GoodTimeAverage.Sample sampleBefore(String uuid, long ts) {
+        List<GoodTimeAverage.Sample> before = samples(grpcClient.queryTimeseries(sampleBeforeRequest(uuid, ts)));
+        return before.isEmpty() ? null : before.get(before.size() - 1);
+    }
+
+    /** The raw samples of a status-grouped reply, merged in time order. */
+    private static List<GoodTimeAverage.Sample> samples(QueryTimeseriesResponse reply) {
+        List<GoodTimeAverage.Sample> out = new ArrayList<>();
+        for (Series series : reply.getSeriesList()) {
+            boolean good = isGoodStatus(seriesStatus(series));
+            for (SeriesPoint pt : series.getDataPointsList()) {
+                out.add(new GoodTimeAverage.Sample(pt.getTimestamp(), toDouble(pt.getValue()), good));
+            }
+        }
+        out.sort(Comparator.comparingLong(GoodTimeAverage.Sample::ts));
+        return out;
+    }
+
+    /** A number as is; anything else is NaN. */
+    private static double toDouble(com.google.protobuf.Value v) {
+        switch (v.getKindCase()) {
+            case NUMBER_VALUE:
+                return v.getNumberValue();
+            default:
+                return Double.NaN;
+        }
     }
 
     /** The Factry aggregate behind Ignition's (time-weighted) "Average". */
@@ -744,13 +869,11 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             // Factry's twa is only right with fill "previous": it then holds each value until the
             // next sample, also the last value from before the bucket or query start, and fills
             // empty buckets. With fill "none" it returns wrong values (100 instead of 1.67 for a
-            // tag at 100 for 1 minute of the hour). twa refuses group by, so a tag filter keeps
-            // the samples whose status is exactly Good: Bad values stay out, but the last Good
-            // value is held through Bad time.
+            // tag at 100 for 1 minute of the hour). twa refuses group by and its tag filter only
+            // matches a status exactly, so it gets no status filter: queryTimeWeightedAverage
+            // keeps its value only for buckets that are Good throughout, where the two agree.
             return QueryTimeseriesRequest.newBuilder()
                     .addMeasurementUUIDs(uuid)
-                    .setTags(com.google.protobuf.Struct.newBuilder()
-                            .putFields("status", com.google.protobuf.Value.newBuilder().setStringValue("Good").build()))
                     .setAggregation(Aggregation.newBuilder()
                             .setName(factryFunction)
                             .setPeriod(period)
