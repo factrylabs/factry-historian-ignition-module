@@ -41,6 +41,9 @@ public class FactryStorageEngine extends AbstractStorageEngine {
                 settings.getGrpcHost() + ":" + settings.getGrpcPort());
     }
 
+    /** A refused batch is retried every few seconds; log the refusal every 5 minutes at most. */
+    private final LogThrottle refusedBatchLog = new LogThrottle(5 * 60 * 1000L);
+
     @Override
     protected StorageResult<AtomicPoint<?>> doStoreAtomic(List<AtomicPoint<?>> points) {
         if (settings.isDebugLogging()) {
@@ -58,10 +61,20 @@ public class FactryStorageEngine extends AbstractStorageEngine {
             Status.Code code = e.getStatus().getCode();
             if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED) {
                 logger.warn("Connection error storing points, S&F will retry: " + e.getMessage());
-                return StorageResult.exception(e, points);
+            } else {
+                long leftOut = refusedBatchLog.pass();
+                String line = "Factry refused " + points.size() + " points (" + code + "), S&F keeps them"
+                        + " and retries: " + e.getMessage();
+                if (leftOut >= 0) {
+                    logger.error(line + (leftOut > 0 ? " (" + leftOut + " more refusals since the last error)" : "")
+                            + "; this error repeats at most every 5 minutes");
+                } else {
+                    logger.debug(line);
+                }
             }
-            logger.error("Server rejected points (" + code + "): " + e.getMessage());
-            return StorageResult.failure(points);
+            // Always attach the error. TagHistoryDataSinkBridge only keeps a batch in S&F when the
+            // result carries one; a failure without an error counts as handled and the points are lost.
+            return StorageResult.exception(e, points);
         } catch (Exception e) {
             metrics.recordStoreError();
             logger.error("Unexpected error storing points via gRPC", e);

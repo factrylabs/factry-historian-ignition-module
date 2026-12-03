@@ -7,13 +7,20 @@ import java.util.function.LongSupplier;
  * interval, so a batch that keeps failing does not fill the gateway log. Thread-safe.
  */
 final class LogThrottle {
+    private final long intervalMs;
+    private final LongSupplier clock;
+    private boolean passedBefore;
+    private long nextPassAt;
+    private long leftOut;
 
     LogThrottle(long intervalMs) {
         this(intervalMs, System::currentTimeMillis);
     }
 
-    /** For tests, which move the clock themselves. Stub: lets every line through. */
+    /** For tests, which move the clock themselves. */
     LogThrottle(long intervalMs, LongSupplier clock) {
+        this.intervalMs = intervalMs;
+        this.clock = clock;
     }
 
     /**
@@ -21,6 +28,15 @@ final class LogThrottle {
      * the last one that went through.
      */
     synchronized long pass() {
-        return 0;
+        long now = clock.getAsLong();
+        if (passedBefore && now < nextPassAt) {
+            leftOut++;
+            return -1;
+        }
+        passedBefore = true;
+        nextPassAt = now + intervalMs;
+        long count = leftOut;
+        leftOut = 0;
+        return count;
     }
 }
