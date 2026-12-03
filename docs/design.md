@@ -261,6 +261,7 @@ Loads tuning values from `factry-historian.properties` (bundled in the .modl). T
 | `grpc.write.deadline.seconds` | 3 | Timeout on `createPoints()` calls |
 | `status.cache.ms` | 30000 | How long to cache historian status (avoids gRPC poll on every UI refresh) |
 | `measurement.cache.refresh.seconds` | 30 | How often to reload measurements from Factry |
+| `measurement.lookup.miss.seconds` | 60 | How long a read remembers that Factry has no measurement with a name, before it looks the name up again |
 | `query.raw.max.points` | 500000 | Most raw points one query reads over all its pens; a range that holds more fails the read. About 200 bytes of heap per point while the query runs |
 | `grpc.read.deadline.seconds` | 30 | Timeout on history queries, on each page of the measurement cache refresh, and on the asset and asset property fetches |
 | `grpc.call.deadline.seconds` | 10 | Timeout on the small calls: collectors, health, collector state |
@@ -300,7 +301,7 @@ Steps 2 to 7 live in `PointWriter`, which the engine calls; it uses no Ignition 
 Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 
 **`doQueryRaw(options, processor)`**:
-1. Maps each `RawQueryKey` to the measurement UUID of the node `mapKeysToNodes` resolved (the cache, refreshed from Factry on a miss)
+1. Maps each `RawQueryKey` to the measurement UUID of the node `mapKeysToNodes` resolved (the cache; on a miss, one exact-name lookup in Factry, see "Resolving a tag" below)
 2. Several keys can read one measurement: Ignition historizes the elements `Arr[0]`, `Arr[1]`, ... of an array tag as paths of their own, and `PointWriter` stores them as one list per row in measurement `Arr`. Each element key gets its element of every row (a row too short for it gives a Bad point without a value) and counts as a pen for `returnSize` and `query.raw.max.points`. The base path `Arr` reads null with `Bad_Unsupported`: a whole list has no place in one column
 3. Builds `QueryTimeseriesRequest` with measurement UUIDs and time range, grouped by status, and reads it in pages of `limit`/`offset` (Factry applies both per series), halving the page when an answer is too large. With `returnSize`, pages stop at the first `returnSize` points. The read fails when the range holds more than `query.raw.max.points` points, or when a page starts before the previous one ended (a Factry that ignores `offset`): part of a range would show as a flat line, since Ignition repeats a pen's last value as Good
 4. Adds per pen the last sample before the start and the first at or after the end, at their own times and qualities, as Ignition's Core Historian adds seed values, so a tag stored on change has a value at the start of a trend. Two requests for all pens, which count towards `query.raw.max.points`. Left out with `NO_BOUND_VALUES`, or with `NO_SEED_VALUES` unless `YES_BOUND_VALUES` is set. Ignition 8.3.6 sets `NO_SEED_VALUES` on every raw read through `queryTagHistory` and `queryRawPoints`, so there they come only with `includeBoundingValues=True`; 8.3.0 to 8.3.5 return them by default
@@ -353,14 +354,14 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 - Measurements: parses stored paths into hierarchical sys/prov/tag structure, publishes folders and leaf nodes
 - Assets: splits asset names on "/" to build folder hierarchy
 - Uses `BrowsePublisher` to emit folder and tag nodes
+- Reads the cache only; it never asks Factry. A measurement made by hand or by another collector shows up from the next cache refresh
 
 **`doQueryMetadata(options, processor)`**:
 - Returns measurement metadata: data type, status, name, engineering specs (UOM, hi/lo limits)
 
-**`lookupUUID(tagPath)`**:
-- Cache hit → return
-- Cache miss → `measurementCache.refresh()` → retry
-- Checks both measurements and assets
+**Resolving a tag** (`findNode` and `doQueryMetadata`, through `MeasurementCache.findForRead`):
+- Cache hit, or an asset with that name → return. An array element `Arr[i]` first checks the cache for `Arr[i]` and for its array `Arr`, and only then asks Factry for either
+- Cache miss → one exact-name lookup in Factry (`GetMeasurementsByFilter` with the name as keyword), so a measurement made since the last refresh reads at once. A name Factry does not have is remembered for `measurement.lookup.miss.seconds` (60 s), so a trend of a misspelt or deleted tag does not ask on every poll. Before, every miss downloaded every measurement of the organisation, twice per read
 
 ---
 
