@@ -162,9 +162,9 @@ final class WriteHealth {
         return ProfileStatus.RUNNING;
     }
 
-    /** Stub: always Collecting, as before. */
+    /** The collector health for Factry: Unstable while the status says Factry does not store writes. */
     synchronized String health() {
-        return "Collecting";
+        return failing() ? "Unstable" : "Collecting";
     }
 
     /** Failed writes spread over the interval, not one failure and then silence. */

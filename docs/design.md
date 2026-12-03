@@ -376,6 +376,8 @@ Extends `AbstractHistorian<FactryHistorianSettings>`. The orchestrator that ties
 
 With Factry as a History Splitter's primary, an Errored status also sends the splitter's queries to the secondary: Ignition's splitter uses a historian only while its status is Good.
 
+The health update the scheduler sends Factry every 30 s says `Unstable` instead of `Collecting` while the status says Factry does not store writes, so Factry's collector list shows it too.
+
 **`handleSettingsChange()`** — reconfigures gRPC client, refreshes cache, updates engines. No restart needed.
 
 **`handleNameChange()`** — returns `true` (no-op). Measurement names in Factry don't include the historian profile name.
