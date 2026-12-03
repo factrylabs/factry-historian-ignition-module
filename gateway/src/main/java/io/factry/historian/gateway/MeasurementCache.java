@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 
 public class MeasurementCache {
     private static final Logger logger = LoggerFactory.getLogger(MeasurementCache.class);
@@ -77,6 +78,9 @@ public class MeasurementCache {
 
     /** Sleeps between the polls for a just-created measurement: about 3 s in all. */
     private final long[] pollBackoffMs;
+
+    /** The current time; tests replace it. */
+    LongSupplier now = System::currentTimeMillis;
 
     public MeasurementCache() {
         this(new long[] {100L, 200L, 400L, 800L, 1500L});
