@@ -52,6 +52,10 @@ public final class ModuleProperties {
         return getLong("query.raw.max.points", 500_000);
     }
 
+    public static long getAggregatedQueryMaxPoints() {
+        return getLong("query.aggregated.max.points", 1_000_000);
+    }
+
     private static long getLong(String key, long defaultValue) {
         String val = props.getProperty(key);
         if (val != null) {

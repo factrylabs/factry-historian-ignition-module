@@ -256,6 +256,7 @@ Loads tuning values from `factry-historian.properties` (bundled in the .modl). T
 | `status.cache.ms` | 30000 | How long to cache historian status (avoids gRPC poll on every UI refresh) |
 | `measurement.cache.refresh.seconds` | 30 | How often to reload measurements from Factry |
 | `query.raw.max.points` | 500000 | Most raw points one query reads over all its pens; a range that holds more fails the read. About 200 bytes of heap per point while the query runs |
+| `query.aggregated.max.points` | 1000000 | Most points one aggregated query returns, pens x intervals (twice for MinMax); a query over it fails before Factry is asked. The engine holds them until every pen is read |
 
 ---
 

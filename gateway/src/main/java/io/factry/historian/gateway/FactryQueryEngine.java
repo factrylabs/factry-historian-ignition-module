@@ -94,8 +94,11 @@ public class FactryQueryEngine extends AbstractQueryEngine {
      */
     long maxRawPoints = ModuleProperties.getRawQueryMaxPoints();
 
-    /** Most points an aggregated read returns over all pens. */
-    long maxAggregatedPoints = Long.MAX_VALUE;
+    /**
+     * Most points an aggregated read returns over all pens (pens x intervals). The engine holds
+     * every pen's points until all pens are read (see HeldInit), so this bounds that memory.
+     */
+    long maxAggregatedPoints = ModuleProperties.getAggregatedQueryMaxPoints();
 
     /**
      * Points per series per raw-query page. About 20 bytes per numeric point on the wire, so a page
@@ -615,6 +618,26 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             String period = timeWindowToPeriod(timeWindow);
             // The bucket length from the period itself, so the module's buckets are Factry's.
             long periodMs = periodMillis(period);
+
+            // Every pen's points are held until all pens are read (see HeldInit), and most
+            // aggregates give a point for every interval. Bound that before asking Factry
+            // anything: fail rather than return part of the range.
+            if (options.getTimeRange().isPresent()) {
+                long rangeMs = options.getTimeRange().get().endTime().toEpochMilli()
+                        - options.getTimeRange().get().startTime().toEpochMilli();
+                long intervals = Math.max(1, (rangeMs + periodMs - 1) / periodMs);
+                long expected = 0;
+                for (AggregatedQueryKey key : options.getQueryKeys()) {
+                    // MinMax gives two points per interval.
+                    expected += "MinMax".equals(key.aggregationType().name()) ? 2 * intervals : intervals;
+                }
+                if (expected > maxAggregatedPoints) {
+                    throw new IllegalStateException("the read would return about " + expected
+                            + " points (" + options.getQueryKeys().size() + " pen(s) x " + intervals
+                            + " intervals), more than " + maxAggregatedPoints + " (query.aggregated.max.points)."
+                            + " Use a longer interval or a shorter time range");
+                }
+            }
 
             var queryKeys = options.getQueryKeys();
             int pointCount = 0;
