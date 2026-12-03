@@ -47,6 +47,11 @@ class FakeFactry extends FactryGrpcClient {
     String createdStatus = "Active";
     /** When set, creates fail with this gRPC status. */
     Status createFailure = null;
+    /** The answer to every history query. */
+    QueryTimeseriesResponse queryResponse = QueryTimeseriesResponse.getDefaultInstance();
+    /** How many of the next history queries fail with {@link #queryFailure}. */
+    int queryFailures = 0;
+    Status queryFailure = Status.UNAVAILABLE;
 
     FakeFactry() {
         super("localhost", 1, OWN, "token", false, false, null);
@@ -124,7 +129,11 @@ class FakeFactry extends FactryGrpcClient {
 
     @Override
     public QueryTimeseriesResponse queryTimeseries(QueryTimeseriesRequest request) {
-        return QueryTimeseriesResponse.getDefaultInstance();
+        if (queryFailures > 0) {
+            queryFailures--;
+            throw new StatusRuntimeException(queryFailure);
+        }
+        return queryResponse;
     }
 
     @Override
