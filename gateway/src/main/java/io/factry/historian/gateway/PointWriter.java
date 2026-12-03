@@ -69,8 +69,8 @@ class PointWriter {
     }
 
     /**
-     * The flush is done: everything was sent, except points that were skipped (null value,
-     * unsupported type), discarded because Factry has no measurement the module may write
+     * The flush is done: everything was sent, except points that were skipped (null value),
+     * discarded because Factry has no measurement the module may write
      * them to, or dropped because the measurement is Paused (see
      * {@link MeasurementCache.WriteRefusal}). Those count as handled, so store and forward
      * neither retries nor quarantines them.
@@ -249,11 +249,9 @@ class PointWriter {
 
             String measurementUUID = uuidByPath.get(tagPath);
             if (measurementUUID == null || measurementUUID.isEmpty()) {
-                if (MeasurementCache.toFactryDataType(value) == null) {
-                    logger.debug("Skipping point for '" + tagPath + "': unsupported value type "
-                            + value.getClass().getName());
-                    continue;
-                }
+                // Every value type an AtomicPoint can hold has a Factry data type (AtomicPoint is
+                // sealed and DataPointFactory only builds Boolean, the Java number types, String
+                // and Date), so a missing UUID means a refusal or a failed creation, never a skip.
                 MeasurementCache.WriteRefusal refusal = refusal(tagPath,
                         measurementCache.writeTarget(tagPath, grpcClient.getCollectorUUID()), newlyRefused);
                 if (refusal == MeasurementCache.WriteRefusal.PAUSED) {
@@ -271,15 +269,8 @@ class PointWriter {
             Point.Builder pb = Point.newBuilder()
                     .setMeasurementUUID(measurementUUID)
                     .setTimestamp(Timestamps.fromMillis(point.timestamp().toEpochMilli()))
-                    .setStatus(qualityToStatus(point.quality().getCode()));
-
-            if (value instanceof Boolean) {
-                pb.setValue(Value.newBuilder().setBoolValue((Boolean) value).build());
-            } else if (value instanceof Number) {
-                pb.setValue(Value.newBuilder().setNumberValue(((Number) value).doubleValue()).build());
-            } else {
-                pb.setValue(Value.newBuilder().setStringValue(value.toString()).build());
-            }
+                    .setStatus(qualityToStatus(point.quality().getCode()))
+                    .setValue(toProtoValue(value));
 
             pointsBuilder.addPoints(pb.build());
             usedUUIDs.add(measurementUUID);
@@ -348,7 +339,7 @@ class PointWriter {
                 // Build a ListValue from the full merged array, in index order.
                 com.google.protobuf.ListValue.Builder listBuilder = com.google.protobuf.ListValue.newBuilder();
                 for (Object val : snap.values) {
-                    appendArrayValue(listBuilder, val);
+                    listBuilder.addValues(toProtoValue(val));
                 }
 
                 Point.Builder pb = Point.newBuilder()
@@ -436,17 +427,23 @@ class PointWriter {
         }
     }
 
-    /** Append a Java value to a protobuf ListValue as the matching Value kind. */
-    private static void appendArrayValue(com.google.protobuf.ListValue.Builder listBuilder, Object val) {
-        if (val instanceof Boolean) {
-            listBuilder.addValues(Value.newBuilder().setBoolValue((Boolean) val));
-        } else if (val instanceof Number) {
-            listBuilder.addValues(Value.newBuilder().setNumberValue(((Number) val).doubleValue()));
-        } else if (val != null) {
-            listBuilder.addValues(Value.newBuilder().setStringValue(val.toString()));
-        } else {
-            listBuilder.addValues(Value.newBuilder().setNullValue(com.google.protobuf.NullValue.NULL_VALUE));
+    /**
+     * The protobuf Value Factry gets for a Java value. Dates go as epoch milliseconds in a number
+     * measurement: they stay exact (well below 2^53) and Factry can chart them. The measurement is
+     * marked DateTime at creation, so the read side can turn them back into Dates. An ISO
+     * string would need a string measurement, which Ignition's raw queries return no rows for.
+     */
+    private static Value toProtoValue(Object value) {
+        if (value instanceof Boolean) {
+            return Value.newBuilder().setBoolValue((Boolean) value).build();
+        } else if (value instanceof java.util.Date) {
+            return Value.newBuilder().setNumberValue(((java.util.Date) value).getTime()).build();
+        } else if (value instanceof Number) {
+            return Value.newBuilder().setNumberValue(((Number) value).doubleValue()).build();
+        } else if (value != null) {
+            return Value.newBuilder().setStringValue(value.toString()).build();
         }
+        return Value.newBuilder().setNullValue(com.google.protobuf.NullValue.NULL_VALUE).build();
     }
 
     private static final String ARRAYS_NOT_READY =

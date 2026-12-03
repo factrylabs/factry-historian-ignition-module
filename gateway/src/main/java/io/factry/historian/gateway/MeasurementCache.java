@@ -235,7 +235,10 @@ public class MeasurementCache {
             return "";
         }
 
-        return resolveMissing(Map.of(tagPath, dataType), grpcClient).getOrDefault(tagPath, "");
+        // Not Map.of: value is null when only a data type is given (array measurements).
+        Map<String, Object> pathToValue = new HashMap<>();
+        pathToValue.put(tagPath, value);
+        return resolveMissing(Map.of(tagPath, dataType), pathToValue, grpcClient).getOrDefault(tagPath, "");
     }
 
     /**
@@ -278,7 +281,7 @@ public class MeasurementCache {
         }
 
         if (!pathToDataType.isEmpty()) {
-            result.putAll(resolveMissing(pathToDataType, grpcClient));
+            result.putAll(resolveMissing(pathToDataType, tagPathToValue, grpcClient));
         }
         return result;
     }
@@ -303,9 +306,12 @@ public class MeasurementCache {
      * rest is abandoned: nothing is created, and only the paths resolved so far are returned.
      * One slow Factry costs a flush one write deadline, not one per new tag.
      *
+     * @param pathToValue a representative value per path, or none: a Date marks a new
+     *                    measurement DateTime when the tag's metadata does not say so
      * @return map from tag path to UUID; absent entries were refused or could not be resolved
      */
-    private Map<String, String> resolveMissing(Map<String, String> pathToDataType, FactryGrpcClient grpcClient) {
+    private Map<String, String> resolveMissing(Map<String, String> pathToDataType, Map<String, Object> pathToValue,
+                                               FactryGrpcClient grpcClient) {
         String collectorUUID = grpcClient.getCollectorUUID();
         Map<String, String> result = new HashMap<>();
         // Paths created although another collector's measurement has the name, and those of
@@ -354,7 +360,7 @@ public class MeasurementCache {
                 CreateMeasurementsRequest.Builder req = CreateMeasurementsRequest.newBuilder();
                 for (String path : toCreate) {
                     req.addMeasurements(buildCreateMeasurement(
-                            path, pathToDataType.get(path), tagMetadata.get(path)));
+                            path, pathToDataType.get(path), metadataFor(path, pathToValue.get(path))));
                 }
                 try {
                     grpcClient.createMeasurements(req.build());
@@ -765,6 +771,20 @@ public class MeasurementCache {
      */
     static final String DEADBAND_STYLE_SETTING = "ignitionDeadbandStyle";
 
+    /**
+     * The cached metadata for a tag that is about to get a measurement. A Date value without a
+     * known Ignition data type (for example one stored by a script) still marks the tag as
+     * DateTime, so the read side can return Dates.
+     */
+    private Map<String, String> metadataFor(String tagPath, Object value) {
+        Map<String, String> metadata = tagMetadata.get(tagPath);
+        if (value instanceof java.util.Date && (metadata == null || !metadata.containsKey(IGNITION_DATA_TYPE))) {
+            metadata = metadata != null ? new HashMap<>(metadata) : new HashMap<>();
+            metadata.put(IGNITION_DATA_TYPE, "DateTime");
+        }
+        return metadata;
+    }
+
     /** The metadata cached for a tag, or null. */
     Map<String, String> tagMetadata(String tagPath) {
         return tagMetadata.get(tagPath);
@@ -911,7 +931,8 @@ public class MeasurementCache {
     static String toFactryDataType(Object value) {
         if (value instanceof Boolean) {
             return "boolean";
-        } else if (value instanceof Number) {
+        } else if (value instanceof Number || value instanceof java.util.Date) {
+            // Dates are stored as epoch milliseconds, see PointWriter.toProtoValue.
             return "number";
         } else if (value instanceof String) {
             return "string";
