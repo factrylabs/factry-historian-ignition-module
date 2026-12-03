@@ -131,6 +131,8 @@ The single point of contact with Factry. Wraps a gRPC `ManagedChannel` and expos
 | `createPoints(Points)` | `CreatePoints` | Write time-series data |
 | `getMeasurements(MeasurementRequest)` | `GetMeasurements` | List all measurements |
 | `createMeasurements(CreateMeasurementsRequest)` | `CreateMeasurements` | Auto-onboard new measurements |
+| `migrateMeasurementSettings(list)` | `GetCollector`, then `MigrateSettings` | Store a tag's data type and Deadband Style on its existing measurement. Replaces each measurement's whole settings Struct and the collector's own settings, so the collector's current settings are read just before and sent along |
+| `getInfo()` | `GetInfo` | Factry's version, checked before `MigrateSettings` |
 | `queryTimeseries(QueryTimeseriesRequest)` | `QueryTimeseries` | Read raw or aggregated data |
 | `getAssets()` | `GetAssets` | List all assets |
 | `testConnection()` | `GetMeasurements` (lightweight) | Connection health check |
@@ -278,6 +280,12 @@ Steps 2 to 7 live in `PointWriter`, which the engine calls; it uses no Ignition 
 **`isEngineUnavailable()`** — returns `true` when the gRPC connection is down. This is how S&F knows to buffer instead of attempting writes.
 
 **`doStoreMetadata()`**: caches each tag's metadata in `MeasurementCache`; it asks Factry nothing by itself. Metadata without a Deadband Style counts as Auto: with Include Metadata on, Ignition can leave a style at its default out. When the module creates a measurement for the tag, its description, engineering units and limits (the `Config` attributes) and the settings `ignitionDataType` (the tag's Ignition data type) and `ignitionDeadbandStyle` (its History Deadband Style, stored as the concrete mode as the SQL historian does: Auto becomes Analog_Compressed for a Float and Discrete otherwise) come from this cache. The cache keeps the metadata after the create.
+
+**Keeping the settings up to date** (`MeasurementCache.syncTagSettings`): `ignitionDataType` and `ignitionDeadbandStyle` are also kept up to date on the existing measurement this collector writes the tag to. Ignition sends the style at every start and on every change of a tag's history configuration, even with Include Metadata off. `doStoreMetadata()` marks the tag pending; after each 30 s cache refresh the scheduler compares each pending tag's derived settings with its cached measurement's and sends `MigrateSettings` for those that differ: at most 500 measurements per call and 2 calls per run. Safeguards:
+- Each entry is the cached copy, refreshed just before, plus the derived settings, so other settings are kept (the call replaces the whole Struct). Only Active measurements are sent: the cache holds no others. While the cache has not loaded, the tags stay pending.
+- Only on a Factry version `MigrateSettings` was checked live on, v8.2.3 to v8.3.x (from `GetInfo`). The version is read again after a failed connection check or a settings change.
+- After PermissionDenied (a proxy in front of Factry may refuse the call on purpose) or Unimplemented, no more calls are made until the profile restarts, logged once at INFO. Other failures are logged once per gRPC status code and tried again at the next run.
+- `MigrateSettings`, checked live on Factry v8.2.3 and v8.3.1, replaces the collector's own settings with its field 1, and an unset field 1 wipes them, so the module reads them with `GetCollector` just before each call and sends them along.
 
 **`doStoreSourceChange()`** — no-op.
 
@@ -477,7 +485,7 @@ FactryStorageEngine.doStoreAtomic(points)
 - **History renaming** — not supported by the Factry platform
 - **Extended scripting** (e.g. `system.factry.queryEvents`) — deferred until customer demand exists
 
-**Metadata only seeds new measurements:** `FactryStorageEngine.doStoreMetadata()` caches the tag metadata, and it is applied when the module creates a measurement (description, engineering units and limits, `ignitionDataType` and `ignitionDeadbandStyle` settings). Later changes to a tag's metadata in Ignition are not pushed to an existing measurement; edit those on the Factry platform.
+**Metadata only seeds new measurements:** `FactryStorageEngine.doStoreMetadata()` caches the tag metadata, and it is applied when the module creates a measurement (description, engineering units and limits, `ignitionDataType` and `ignitionDeadbandStyle` settings). Later changes to a tag's metadata in Ignition are not pushed to an existing measurement, except the two settings (with `MigrateSettings`); edit the rest on the Factry platform.
 
 **Pagination:** The design document lists pagination as a provider requirement. In practice, there is no paginated use case — charts receive the full dataset and Jython scripts get a complete `DataSet` object. The gRPC proto does define `limit`/`offset` fields on `QueryTimeseriesRequest`, so pagination can be added if Factry ever imposes response size limits.
 

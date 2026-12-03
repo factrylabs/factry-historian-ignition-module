@@ -271,6 +271,8 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
             storageEngine.updateSettings(newSettings);
             this.settings = newSettings;
 
+            // The new endpoint may run another Factry version: read it again before MigrateSettings.
+            measurementCache.forgetFactryVersion();
             // Re-test against the new endpoint so the gateway UI reflects the change on its
             // next poll, not up to STATUS_CHECK_MS later.
             refreshConnectionStatus();
@@ -312,6 +314,10 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         Status check = grpcClient.checkConnection();
         writeHealth.connectionChecked(check);
         boolean connected = check.isOk();
+        if (!connected) {
+            // Factry may come back upgraded: read its version again before MigrateSettings.
+            measurementCache.forgetFactryVersion();
+        }
 
         // Toggle S&F sink: when Factry is down, stop accepting so points stay in pending.
         // When Factry is back, re-initialize so forwarding resumes.
@@ -447,6 +453,11 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
             }
         } catch (Exception e) {
             logger.warn("Failed to refresh measurement cache: " + e.getMessage());
+        }
+        try {
+            measurementCache.syncTagSettings(grpcClient);
+        } catch (Exception e) {
+            logger.warn("Failed to store the settings derived from the tags: " + e.getMessage());
         }
     }
 
