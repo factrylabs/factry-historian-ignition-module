@@ -138,7 +138,7 @@ The single point of contact with Factry. Wraps a gRPC `ManagedChannel` and expos
 **Key design points:**
 - **TLS modes**: plain text, TLS with bundled CA cert, TLS with insecure trust (skip verification), fallback to system trust store
 - **Connection tracking**: `connected` flag set to `false` on `createPoints()` failure, checked by `StorageEngine.isEngineUnavailable()` so S&F can buffer without hitting the network
-- **Deadlines**: every call has one, so a Factry that never answers cannot hang the module: 3 s for writes, 30 s for history queries, each cache refresh page and the asset fetches, 10 s for the other small calls (configurable via `ModuleProperties`). The connection test has a fixed 5 s
+- **Deadlines**: every call has one, so a Factry that never answers cannot hang the module: 3 s plus 1 ms per point or measurement (at most 30 s) for writes and measurement creation, 30 s for history queries, each cache refresh page and the asset fetches, 10 s for the other small calls (configurable via `ModuleProperties`). The connection test has a fixed 5 s
 - **Auth headers**: every call includes `collectoruuid` + `authorization: Bearer <token>` metadata
 - **Read/write lock**: prevents race conditions during `reconfigure()` — old channel is shut down and replaced atomically. `reconfigure()` and `shutdown()` wait at most 3 s for running calls, then cancel them
 - **Reconfiguration**: `handleSettingsChange()` calls `reconfigure()` to swap the channel without restarting the module
@@ -254,6 +254,8 @@ Loads tuning values from `factry-historian.properties` (bundled in the .modl). T
 | `grpc.read.deadline.seconds` | 30 | Timeout on history queries, on each page of the measurement cache refresh, and on the asset and asset property fetches |
 | `grpc.call.deadline.seconds` | 10 | Timeout on the small calls: collectors, health, collector state |
 | `grpc.shutdown.grace.seconds` | 3 | How long a settings save or shutdown waits for running calls before it cancels them |
+| `grpc.write.deadline.ms.per.point` | 1 | Added to `grpc.write.deadline.seconds` per point on `createPoints()`, and to the `createMeasurements()` timeout per measurement |
+| `grpc.write.deadline.max.seconds` | 30 | Ceiling on the `createPoints()` and `createMeasurements()` timeouts |
 
 ---
 
