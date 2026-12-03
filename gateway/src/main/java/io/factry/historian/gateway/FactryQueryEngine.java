@@ -378,40 +378,38 @@ public class FactryQueryEngine extends AbstractQueryEngine {
 
             QueryTimeseriesResponse reply = grpcClient.queryTimeseries(reqBuilder.build());
 
-            // A measurement now spans multiple status-series. Collect all of a measurement's points
-            // (each carrying its series' quality), then merge-sort by timestamp before emitting —
-            // Ignition expects time-ordered points per key.
-            record RawPt(long ts, Object value, QualityCode quality) {}
-            Map<String, List<RawPt>> pointsByUuid = new LinkedHashMap<>();
+            // A measurement spans several status series. Each point carries its key and its
+            // series' quality, so the points of all pens can be put in one time order.
+            record RawPt(RawQueryKey key, long ts, Object value, QualityCode quality) {}
+            List<RawPt> merged = new ArrayList<>();
             for (Series series : reply.getSeriesList()) {
                 String uuid = series.hasMeasurementUUID() ? series.getMeasurementUUID() : "";
                 if (!uuidToKeyMap.containsKey(uuid)) {
                     continue;
                 }
                 QualityCode quality = statusToQuality(seriesStatus(series));
-                List<RawPt> pts = pointsByUuid.computeIfAbsent(uuid, k -> new ArrayList<>());
+                RawQueryKey key = uuidToKeyMap.get(uuid);
                 for (SeriesPoint pt : series.getDataPointsList()) {
-                    pts.add(new RawPt(pt.getTimestamp(), protoValueToJava(pt.getValue()), quality));
+                    merged.add(new RawPt(key, pt.getTimestamp(), protoValueToJava(pt.getValue()), quality));
                 }
             }
 
+            // Ignition's raw reader builds wide rows from one stream: each point closes the rows up
+            // to its timestamp, so every pen must be handed over in one time order. Pen by pen,
+            // the second pen's points go back in time and the dataset gets rows out of order, with
+            // the first pen's last value carried into them.
+            merged.sort(Comparator.comparingLong(RawPt::ts));
+
             int totalPoints = 0;
-            for (Map.Entry<String, List<RawPt>> entry : pointsByUuid.entrySet()) {
-                RawQueryKey key = uuidToKeyMap.get(entry.getKey());
-                QualifiedPath path = key.source();
-                List<RawPt> pts = entry.getValue();
-                pts.sort(Comparator.comparingLong(RawPt::ts));
+            for (RawPt p : merged) {
+                AtomicPoint<?> atomicPoint = DataPointFactory.createAtomicPoint(
+                        p.value(), p.quality(), Instant.ofEpochMilli(p.ts()), p.key().source());
 
-                for (RawPt p : pts) {
-                    AtomicPoint<?> atomicPoint = DataPointFactory.createAtomicPoint(
-                            p.value(), p.quality(), Instant.ofEpochMilli(p.ts()), path);
-
-                    if (!processor.onPointAvailable(key, atomicPoint)) {
-                        processor.onComplete();
-                        return Optional.of(totalPoints);
-                    }
-                    totalPoints++;
+                if (!processor.onPointAvailable(p.key(), atomicPoint)) {
+                    processor.onComplete();
+                    return Optional.of(totalPoints);
                 }
+                totalPoints++;
             }
 
             processor.onComplete();
