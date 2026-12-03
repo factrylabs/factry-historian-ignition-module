@@ -58,6 +58,52 @@ class PointWriterTest {
         assertEquals(2, metrics.getStorePointCount());
     }
 
+    /** A fake Factry that refuses every CreateMeasurements call. */
+    static FakeFactry factryThatRefusesCreates() {
+        return new FakeFactry() {
+            @Override
+            public io.factry.historian.proto.CreateMeasurementsReply createMeasurements(
+                    io.factry.historian.proto.CreateMeasurementsRequest request) {
+                throw io.grpc.Status.INTERNAL.asRuntimeException();
+            }
+        };
+    }
+
+    @Test
+    void aFlushWithAPointWhoseMeasurementCouldNotBeCreatedIsRetriedWhole() {
+        FakeFactry refusing = factryThatRefusesCreates();
+        try {
+            refusing.add("default/Tank/Level", "level-uuid");
+            cache.refresh(refusing);
+
+            StorageResult<AtomicPoint<?>> result = new PointWriter(refusing, cache, metrics)
+                    .write(List.of(point("Tank/Level", 2.0), point("Tank/New", 1.0)));
+
+            assertEquals(StorageResult.Type.EXCEPTION, result.type(), "the deferred point must not be acknowledged");
+            assertEquals(1, refusing.sent.size(), "the other points were sent, and are re-sent on retry");
+            assertEquals("level-uuid", refusing.sent.get(0).getPoints(0).getMeasurementUUID());
+        } finally {
+            refusing.shutdown();
+        }
+    }
+
+    @Test
+    void aFlushWhoseOnlyMeasurementCannotBeCreatedIsKeptForRetry() {
+        FakeFactry refusing = factryThatRefusesCreates();
+        try {
+            refusing.add("default/Tank/Level", "level-uuid");
+            cache.refresh(refusing);
+
+            StorageResult<AtomicPoint<?>> result = new PointWriter(refusing, cache, metrics)
+                    .write(List.of(point("Tank/New", 1.0)));
+
+            assertEquals(StorageResult.Type.EXCEPTION, result.type());
+            assertTrue(refusing.sent.isEmpty());
+        } finally {
+            refusing.shutdown();
+        }
+    }
+
     @Test
     void anArrayIsSentAsOneMergedValue() {
         factry.add("default/Tank/Profile", "profile-uuid");
