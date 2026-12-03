@@ -218,6 +218,59 @@ class FactryQueryEngineBucketTest {
     }
 
     @Test
+    void count_isZeroForABucketWithoutGoodSamples() throws Exception {
+        String u = factry.addMeasurement("default/out", "number");
+        for (int s = 0; s < 13; s++) {
+            factry.add(u, T0 + s * 1000L, s, "Good");
+        }
+        factry.add(u, T0 + 25_000, 99, "Bad");
+        for (int s = 40; s < 60; s++) {
+            factry.add(u, T0 + s * 1000L, s, "Good");
+        }
+
+        // Before the fix Ignition copied a neighbour's count into the empty buckets: 10, 3, 10, 10, 10, 10.
+        assertColumn(read(AggregationMode.Count), 10.0, 3.0, 0.0, 0.0, 10.0, 10.0);
+        assertColumn(read(AggregationMode.Count, FillMode.DERIVED, T0 + 3_600_000), 10.0, 3.0, 0.0, 0.0, 10.0, 10.0);
+    }
+
+    @Test
+    void count_ofATagStoredEvery10Minutes_hasAZeroForEveryEmptyBucket() throws Exception {
+        // Seen live: samples at minutes 0, 10, 20, 30 and 50, Count over the hour in 12 buckets.
+        // Ignition's own historian gives 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0; this gave 1 everywhere.
+        String u = factry.addMeasurement("default/out", "number");
+        for (int minute : new int[]{0, 10, 20, 30, 50}) {
+            factry.add(u, T0 + minute * 60_000L, minute, "Good");
+        }
+
+        WideHistoryQuery.Dataset ds = WideHistoryQuery.wide(engine(T0 + 7_200_000), T0, T0 + 3_600_000, 12,
+                AggregationMode.Count, FillMode.NONE, "out");
+
+        assertNull(ds.error, ds::toString);
+        assertEquals(Arrays.asList(1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0), column(ds),
+                ds::toString);
+    }
+
+    @Test
+    void count_withoutAnySamples_isZero_andBadFromNowOn() throws Exception {
+        factry.addMeasurement("default/out", "number");
+
+        assertColumn(read(AggregationMode.Count, FillMode.NONE, T0 + 30_000), 0.0, 0.0, 0.0, BAD, BAD, BAD);
+    }
+
+    @Test
+    void count_addsUpSeveralGoodStatusesInOneBucket() {
+        String u = factry.addMeasurement("default/out", "number");
+        factry.add(u, T0 + 1_000, 3, "Good");
+        factry.add(u, T0 + 2_000, 5, "GoodLocalOverride");
+        factry.add(u, T0 + 3_000, 4, "Good");
+        factry.add(u, T0 + 4_000, 4, "Bad");
+
+        FactryQueryEngineAverageTest.Recorder rec = aggregated(AggregationMode.Count, T0 + 3_600_000);
+
+        assertEquals(Arrays.asList(3.0, 0.0, 0.0, 0.0, 0.0, 0.0), values(rec));
+    }
+
+    @Test
     void severalGoodStatusesInOneBucket_giveOnePoint() {
         String u = factry.addMeasurement("default/out", "number");
         factry.add(u, T0 + 1_000, 3, "Good");
