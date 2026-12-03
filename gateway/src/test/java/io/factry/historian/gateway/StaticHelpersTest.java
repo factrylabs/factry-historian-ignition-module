@@ -3,8 +3,11 @@ package io.factry.historian.gateway;
 import com.google.protobuf.Value;
 import com.inductiveautomation.ignition.common.model.values.QualityCode;
 import com.inductiveautomation.ignition.common.sqltags.model.types.DataType;
+import io.factry.historian.proto.QueryTimeseriesRequest;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -18,8 +21,9 @@ class StaticHelpersTest {
     class ToFactryAggregateFunction {
 
         @Test
-        void average() {
-            assertEquals("mean", FactryQueryEngine.toFactryAggregateFunction("Average"));
+        void average_isTimeWeighted() {
+            // Ignition's "Average" is time-weighted; "SimpleAverage" is the mean of the samples.
+            assertEquals("twa", FactryQueryEngine.toFactryAggregateFunction("Average"));
         }
 
         @Test
@@ -206,6 +210,90 @@ class StaticHelpersTest {
         @Test
         void unknownDefaultsToFloat8() {
             assertEquals(DataType.Float8, FactryRecord.toIgnitionDataType("custom"));
+        }
+    }
+
+    // =========================================================================
+    // FactryQueryEngine.aggregateRequest
+    // =========================================================================
+
+    @Nested
+    class AggregateRequest {
+
+        @Test
+        void timeWeightedAverage_holdsThePreviousValue_withoutStatusFilter() {
+            // Checked against Factry 8.2.3: twa is only right with fill "previous" (a tag at 100
+            // for 1 minute of the hour gives 1.666667; fill "none" gives 100), and refuses group by.
+            // A tag filter status=Good holds the last Good value through an outage and misses Good
+            // sub-statuses (exact match), so there is none: Bad time is masked from a status
+            // aggregate instead (GoodTimeAverage).
+            QueryTimeseriesRequest req = FactryQueryEngine.aggregateRequest("u1", "twa", "10m").build();
+
+            assertEquals("twa", req.getAggregation().getName());
+            assertEquals("10m", req.getAggregation().getPeriod());
+            assertEquals("previous", req.getAggregation().getFillType());
+            assertEquals(0, req.getGroupByCount());
+            assertFalse(req.hasTags());
+            assertEquals(List.of("u1"), req.getMeasurementUUIDsList());
+        }
+
+        @Test
+        void theFallbackTwa_keepsTheGoodSamples() {
+            QueryTimeseriesRequest req = FactryQueryEngine.goodOnlyTwaRequest("u1", "10m").build();
+
+            assertEquals("previous", req.getAggregation().getFillType());
+            assertEquals("Good", req.getTags().getFieldsOrThrow("status").getStringValue());
+        }
+
+        @Test
+        void otherAggregates_groupByStatusWithoutFill() {
+            QueryTimeseriesRequest req = FactryQueryEngine.aggregateRequest("u1", "mean", "10m").build();
+
+            assertEquals("mean", req.getAggregation().getName());
+            assertEquals("none", req.getAggregation().getFillType());
+            assertEquals(List.of("status"), req.getGroupByList());
+            assertFalse(req.hasTags());
+        }
+    }
+
+    // =========================================================================
+    // FactryQueryEngine.periodMillis and the requests per bucket
+    // =========================================================================
+
+    @Nested
+    class Buckets {
+
+        @Test
+        void periodMillis_readsThePeriodFactryGets() {
+            // The module cuts buckets of this length; Factry makes them from the period string.
+            assertEquals(3_600_000, FactryQueryEngine.periodMillis("1h"));
+            assertEquals(90_000, FactryQueryEngine.periodMillis("1m30s"));
+            assertEquals(600, FactryQueryEngine.periodMillis("600ms"));
+            assertEquals(1_500, FactryQueryEngine.periodMillis("1s500ms"));
+            assertEquals(86_400_000, FactryQueryEngine.periodMillis("24h"));
+            assertThrows(IllegalArgumentException.class, () -> FactryQueryEngine.periodMillis(""));
+        }
+
+        @Test
+        void bucketStatus_isLastPerStatusWithoutFill() {
+            QueryTimeseriesRequest req = FactryQueryEngine.bucketStatusRequest("u1", "10m").build();
+
+            assertEquals("last", req.getAggregation().getName());
+            assertEquals("10m", req.getAggregation().getPeriod());
+            assertEquals("none", req.getAggregation().getFillType());
+            assertEquals(List.of("status"), req.getGroupByList());
+        }
+
+        @Test
+        void sampleBefore_isTheLatestSamplePerStatusBeforeStart() {
+            // Factry's end is exclusive and its limit applies per series.
+            QueryTimeseriesRequest req = FactryQueryEngine.sampleBeforeRequest("u1", 5_000);
+
+            assertEquals(5_000, req.getEnd().getSeconds() * 1000);
+            assertTrue(req.getDesc());
+            assertEquals(1, req.getLimit());
+            assertEquals(List.of("status"), req.getGroupByList());
+            assertFalse(req.hasAggregation());
         }
     }
 }
