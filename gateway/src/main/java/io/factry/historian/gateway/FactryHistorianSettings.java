@@ -11,15 +11,21 @@ public class FactryHistorianSettings implements HistorianSettings {
 
     private String collectorUUID = "";
     private String collectorName = "";
-    private static final String DEFAULT_GRPC_HOST = "localhost";
-    private static final int DEFAULT_GRPC_PORT = 9876;
-    private String grpcHost = DEFAULT_GRPC_HOST;
-    private int grpcPort = DEFAULT_GRPC_PORT;
-    // grpcHost and grpcPort as stored, kept at the first applyTokenDefaults: that one replaces the
-    // defaults with the token's values, and a later token (from a secret provider) must start from
-    // the stored values again.
-    private transient String storedGrpcHost;
-    private transient Integer storedGrpcPort;
+    // Where the gateway reaches Factry when that is not what the token says (Docker, NAT, a DMZ
+    // name). Blank or 0: the token's host and grpc-port.
+    private String hostOverride = "";
+    private Integer portOverride;
+    // Host and port as profiles saved before the overrides existed hold them, then hidden. Moved
+    // to the overrides when the profile is decoded. "localhost" and 9876 were the class defaults,
+    // written with every save, so they mean "from the token".
+    private static final String LEGACY_DEFAULT_HOST = "localhost";
+    private static final int LEGACY_DEFAULT_PORT = 9876;
+    private String grpcHost;
+    private Integer grpcPort;
+    // Resolved from the token and the overrides by applyTokenDefaults; never stored, so a resolved
+    // value cannot turn into an override.
+    private transient String host = "";
+    private transient int port;
     // On only for a Factry whose gRPC TLS is off (USE_SELF_SIGNED_CERTIFICATE=false) with nothing in
     // between that ends TLS. Null (not stored) is off; a Boolean so decode can tell it from a stored
     // false, which then wins over a legacy useTls.
@@ -71,20 +77,31 @@ public class FactryHistorianSettings implements HistorianSettings {
         this.collectorName = collectorName;
     }
 
-    public String getGrpcHost() {
-        return grpcHost;
+    public String getHostOverride() {
+        return hostOverride;
     }
 
-    public void setGrpcHost(String grpcHost) {
-        this.grpcHost = grpcHost;
+    public void setHostOverride(String hostOverride) {
+        this.hostOverride = hostOverride;
     }
 
-    public int getGrpcPort() {
-        return grpcPort;
+    public Integer getPortOverride() {
+        // 0, not empty, is "not set" in the form; a profile saved before the overrides holds null.
+        return isSet(portOverride) ? portOverride : 0;
     }
 
-    public void setGrpcPort(int grpcPort) {
-        this.grpcPort = grpcPort;
+    public void setPortOverride(Integer portOverride) {
+        this.portOverride = portOverride;
+    }
+
+    /** The host the client connects to; set by {@link #applyTokenDefaults(String)}. */
+    public String getHost() {
+        return host;
+    }
+
+    /** The port the client connects to; set by {@link #applyTokenDefaults(String)}. */
+    public int getPort() {
+        return port;
     }
 
     public boolean isDebugLogging() {
@@ -95,12 +112,32 @@ public class FactryHistorianSettings implements HistorianSettings {
         this.debugLogging = debugLogging;
     }
 
-    /** An older profile's "Use TLS" off becomes Plain Text on, unless Plain Text is stored too. */
+    /**
+     * Moves the host and port of a profile saved before the overrides existed into the overrides,
+     * so they show in the form and the next save stores them under the new names. Its "Use TLS"
+     * off becomes Plain Text on, unless Plain Text is stored too.
+     */
     void moveLegacyConnectionSettings() {
+        if (isBlank(hostOverride) && !isBlank(grpcHost) && !LEGACY_DEFAULT_HOST.equals(grpcHost)) {
+            hostOverride = grpcHost;
+        }
+        if (!isSet(portOverride) && grpcPort != null && grpcPort != LEGACY_DEFAULT_PORT && grpcPort != 0) {
+            portOverride = grpcPort;
+        }
+        grpcHost = null;
+        grpcPort = null;
         if (plainText == null && useTls != null) {
             plainText = !useTls;
         }
         useTls = null;
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private static boolean isSet(Integer port) {
+        return port != null && port != 0;
     }
 
     public boolean isPlainText() {
@@ -168,9 +205,8 @@ public class FactryHistorianSettings implements HistorianSettings {
     }
 
     /**
-     * Extract collectorUUID, grpcHost, and grpcPort from the JWT token payload.
-     * These fields are no longer exposed in the UI — the token is the single
-     * source of truth for connection settings.
+     * Extract the collector, host, port and certificate from the JWT token payload. Host Override
+     * and Port Override, when set, win over the token's host and port.
      *
      * @param resolvedToken the plaintext JWT string, as pasted
      * @return the token to send to Factry, see {@link JwtTokenParser#normalize(String)}
@@ -181,29 +217,16 @@ public class FactryHistorianSettings implements HistorianSettings {
         this.collectorUUID = claims.collectorUUID();
         this.collectorName = claims.collectorName();
         this.factryCertificate = claims.factryCertificate();
-        this.tls = !isPlainText() || factryCertificate || skipTlsVerification
-                || (customCaCert != null && !customCaCert.isBlank());
+        this.tls = !isPlainText() || factryCertificate || skipTlsVerification || !isBlank(customCaCert);
+        boolean hostOverridden = !isBlank(hostOverride);
+        boolean portOverridden = isSet(portOverride);
+        this.host = hostOverridden ? hostOverride.trim() : claims.host();
+        this.port = portOverridden ? portOverride : claims.port();
 
-        if (storedGrpcHost == null) {
-            storedGrpcHost = grpcHost;
-            storedGrpcPort = grpcPort;
-        }
-        // Only apply host/port from token if config still has defaults.
-        if (DEFAULT_GRPC_HOST.equals(storedGrpcHost)) {
-            this.grpcHost = claims.host();
-        } else {
-            this.grpcHost = storedGrpcHost;
-            logger.info("Config grpcHost '{}' overrides token host '{}'", storedGrpcHost, claims.host());
-        }
-        if (DEFAULT_GRPC_PORT == storedGrpcPort) {
-            this.grpcPort = claims.port();
-        } else {
-            this.grpcPort = storedGrpcPort;
-            logger.info("Config grpcPort '{}' overrides token port '{}'", storedGrpcPort, claims.port());
-        }
-
-        logger.info("Extracted from token: collectorName={}, collectorUUID={}, host={}, port={}, {}",
-                collectorName, collectorUUID, grpcHost, grpcPort,
+        logger.info("Collector {} ({}): connecting to {}:{} (host {}, port {}), {}", collectorName, collectorUUID,
+                host, port,
+                hostOverridden ? "from Host Override, the token says " + claims.host() : "from the token",
+                portOverridden ? "from Port Override, the token says " + claims.port() : "from the token",
                 FactryGrpcClient.tlsLabel(tls, skipTlsVerification, customCaCert, factryCertificate));
         if (isPlainText() && tls) {
             logger.info("Collector {}: Plain Text (No TLS) is on, but {}. Connecting with TLS.", collectorName,
@@ -212,7 +235,7 @@ public class FactryHistorianSettings implements HistorianSettings {
         } else if (!tls) {
             logger.warn("Collector {}: Plain Text (No TLS) is on, so the collector token is sent unencrypted to {}:{}."
                     + " Turn it off unless Factry's gRPC TLS is off and nothing in between can read the traffic.",
-                    collectorName, grpcHost, grpcPort);
+                    collectorName, host, port);
         }
         return claims.token();
     }
@@ -261,10 +284,10 @@ public class FactryHistorianSettings implements HistorianSettings {
         if (collectorName == null || collectorName.trim().isEmpty()) {
             throw new IllegalArgumentException("Collector name is required (should be extracted from token)");
         }
-        if (grpcHost == null || grpcHost.trim().isEmpty()) {
+        if (host == null || host.trim().isEmpty()) {
             throw new IllegalArgumentException("Host is required (should be extracted from token)");
         }
-        if (grpcPort < 1 || grpcPort > 65535) {
+        if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("Port must be between 1 and 65535");
         }
         // Surface a bad custom CA certificate at save time rather than as an opaque TLS
@@ -279,8 +302,8 @@ public class FactryHistorianSettings implements HistorianSettings {
                 ", collectorUUID='" + collectorUUID + '\'' +
                 ", collectorToken=" + (collectorToken == null ? (token == null || token.isBlank() ? "none" : "plain text")
                         : collectorToken.getType()) +
-                ", grpcHost='" + grpcHost + '\'' +
-                ", grpcPort=" + grpcPort +
+                ", hostOverride='" + hostOverride + '\'' +
+                ", portOverride=" + portOverride +
                 ", debugLogging=" + debugLogging +
                 ", plainText=" + plainText +
                 ", skipTlsVerification=" + skipTlsVerification +

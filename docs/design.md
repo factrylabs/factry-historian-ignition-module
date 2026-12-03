@@ -180,6 +180,8 @@ A Java `record` that defines the **Gateway UI form** for creating/editing a hist
 | Field | Category | Type | Default |
 |-------|----------|------|---------|
 | `collectorToken` | Connection | secret (Embedded or Referenced) | *(none)* |
+| `hostOverride` | Connection | text | *(empty: the token's host)* |
+| `portOverride` | Connection | number | `0` (the token's grpc-port) |
 | `plainText` | Connection | checkbox | `false` |
 | `skipTlsVerification` | Connection | checkbox | `false` |
 | `batchSize` | Advanced | number | `100` |
@@ -203,7 +205,8 @@ Ignition fires no change for a save without changes, so a Referenced token is re
 
 Internal settings object implementing `HistorianSettings`. Holds all configuration plus derived fields:
 
-- `applyTokenDefaults(token)`: cleans the token with `JwtTokenParser.normalize()`, parses the JWT to extract `grpcHost`, `grpcPort`, `collectorUUID`, and returns the cleaned token, which the provider gives to the gRPC client. It also reads the token's `use-self-signed-certificate` claim and decides whether the client uses TLS (`usesTls()`)
+- `applyTokenDefaults(token)`: cleans the token with `JwtTokenParser.normalize()`, parses the JWT for the collector, host, port and certificate claim, and returns the cleaned token, which the provider gives to the gRPC client. The host and port used (`getHost()`, `getPort()`) are the overrides when set, else the token's; they are transient, so a resolved value never turns into a stored override, and a new token moves them. It logs once where it connects, whether each value came from the token or an override, and the certificate check. It also reads the token's `use-self-signed-certificate` claim and decides whether the client uses TLS (`usesTls()`)
+- Host and port of profiles saved before the overrides (`grpcHost`, `grpcPort`) are moved into `hostOverride` and `portOverride` when the profile is decoded, so they show in the form and the next save stores the new keys. `localhost` and `9876` were the defaults written with every save, so they count as not set
 - A stored `useTls` ("Use TLS" of older profiles) becomes `plainText` when the profile is decoded: `false` turns Plain Text on, which still means TLS against a Factry whose token claims its built-in certificate. A stored `plainText` wins
 - `validate()` — checks that collector ID, host, port (1-65535), batch size (>0), batch interval (>0) are valid
 

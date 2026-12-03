@@ -19,7 +19,7 @@ class FactryHistorianConfigTest {
     @Test
     void roundTrip_preservesAllFieldsIncludingCustomCaCert() {
         FactryHistorianConfig original = new FactryHistorianConfig(
-                FakeSecrets.embedded("the-token"), false, false, PEM, true, "/");
+                FakeSecrets.embedded("the-token"), "historian", 8001, false, false, PEM, true, "/");
 
         FactryHistorianSettings settings = original.toSettings();
         assertEquals(PEM, settings.getCustomCaCert());
@@ -31,7 +31,7 @@ class FactryHistorianConfigTest {
     @Test
     void toSettings_mapsCustomCaCert() {
         FactryHistorianConfig config = new FactryHistorianConfig(
-                FakeSecrets.embedded("t"), true, false, PEM, false, "");
+                FakeSecrets.embedded("t"), "", null, true, false, PEM, false, "");
         assertEquals(PEM, config.toSettings().getCustomCaCert());
     }
 

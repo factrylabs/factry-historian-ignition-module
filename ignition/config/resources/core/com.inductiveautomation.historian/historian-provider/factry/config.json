@@ -7,8 +7,8 @@
     "batchSize": 100,
     "collectorUUID": "ff87b4ea-275f-11f1-9d9b-9649cbb854a0",
     "debugLogging": true,
-    "grpcHost": "historian",
-    "grpcPort": 8001,
+    "hostOverride": "historian",
+    "portOverride": 8001,
     "skipTlsVerification": true,
     "storeAndForwardEngine": "",
     "collectorToken": {

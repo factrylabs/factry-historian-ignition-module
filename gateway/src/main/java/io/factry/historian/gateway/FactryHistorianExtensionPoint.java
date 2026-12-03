@@ -68,7 +68,7 @@ public class FactryHistorianExtensionPoint extends HistorianExtensionPoint<Factr
         this.context = context;
     }
 
-    /** Moves an older profile's "Use TLS"; see {@link FactryHistorianSettings#moveLegacyConnectionSettings()}. */
+    /** Shows the host and port of an older profile as overrides; see {@link FactryHistorianSettings#moveLegacyConnectionSettings()}. */
     @Override
     public FactryHistorianSettings decode(JsonElement json) throws DecodingException {
         FactryHistorianSettings settings = super.decode(json);
@@ -101,6 +101,11 @@ public class FactryHistorianExtensionPoint extends HistorianExtensionPoint<Factr
      */
     @Override
     protected void validate(FactryHistorianSettings settings, ValidationErrors.Builder errors) {
+        Integer port = settings.getPortOverride();
+        if (port != null && (port < 0 || port > 65535)) {
+            errors.addFieldMessage("portOverride", "Port Override must be between 1 and 65535, or 0 to use the"
+                    + " token's port.");
+        }
         SecretConfig secret = settings.getCollectorToken();
         if (secret == null || !secret.isEmbedded() || context == null) {
             return;

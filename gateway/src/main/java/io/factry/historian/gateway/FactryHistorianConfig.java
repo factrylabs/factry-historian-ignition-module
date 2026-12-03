@@ -5,6 +5,8 @@ import com.inductiveautomation.ignition.gateway.dataroutes.openapi.annotations.D
 import com.inductiveautomation.ignition.gateway.dataroutes.openapi.annotations.FormCategory;
 import com.inductiveautomation.ignition.gateway.dataroutes.openapi.annotations.FormField;
 import com.inductiveautomation.ignition.gateway.dataroutes.openapi.annotations.Label;
+import com.inductiveautomation.ignition.gateway.dataroutes.openapi.annotations.Maximum;
+import com.inductiveautomation.ignition.gateway.dataroutes.openapi.annotations.Minimum;
 import com.inductiveautomation.ignition.gateway.dataroutes.openapi.annotations.NonSecret;
 import com.inductiveautomation.ignition.gateway.dataroutes.openapi.annotations.Required;
 import com.inductiveautomation.ignition.gateway.secrets.SecretConfig;
@@ -19,6 +21,26 @@ public record FactryHistorianConfig(
                 + "encrypted. Referenced: read it from a secret provider. Connection settings (host, port, "
                 + "collector ID) are extracted from it.")
         SecretConfig collectorToken,
+
+        @FormCategory("Connection")
+        @Label("Host Override")
+        @FormField(FormFieldType.TEXT)
+        @DefaultValue("")
+        @Description("Optional. The host name or IP address the gateway reaches Factry Historian on, when that is not "
+                + "the host in the token (Docker, NAT, another DNS name). Leave empty to use the token's host. A new "
+                + "token does not change this value.")
+        String hostOverride,
+
+        @FormCategory("Connection")
+        @Label("Port Override")
+        @FormField(FormFieldType.NUMBER)
+        // Ignition's form has no empty number field (a cleared one is refused), so 0 means "not set".
+        @DefaultValue("0")
+        @Minimum("0")
+        @Maximum("65535")
+        @Description("Optional. Factry Historian's gRPC port as the gateway reaches it, when that is not the "
+                + "grpc-port in the token. 0 (the default) uses the token's port. A new token does not change this value.")
+        Integer portOverride,
 
         // Off by default, as every checkbox here: Ignition's create form shows no defaults
         // (FactryHistorianExtensionPoint.defaultSettings), so a box that defaults to on would look off.
@@ -49,7 +71,7 @@ public record FactryHistorianConfig(
                 + "Factry's own CA. When Factry Historian, or a proxy in front of it, has a certificate of its own from "
                 + "an internal CA or a self-signed one, paste that CA (or the self-signed certificate) in PEM here. The "
                 + "module then trusts it besides the system CAs, and the certificate must name the host the gateway "
-                + "connects to. Ignored when 'Skip TLS Verification' is on.")
+                + "connects to (Host Override, or the token's host). Ignored when 'Skip TLS Verification' is on.")
         String customCaCert,
 
         @FormCategory("Advanced")
@@ -72,6 +94,8 @@ public record FactryHistorianConfig(
     public FactryHistorianSettings toSettings() {
         FactryHistorianSettings settings = new FactryHistorianSettings();
         settings.setCollectorToken(collectorToken);
+        settings.setHostOverride(hostOverride);
+        settings.setPortOverride(portOverride);
         settings.setPlainText(plainText);
         settings.setSkipTlsVerification(skipTlsVerification);
         settings.setCustomCaCert(customCaCert);
@@ -83,6 +107,8 @@ public record FactryHistorianConfig(
     public static FactryHistorianConfig fromSettings(FactryHistorianSettings settings) {
         return new FactryHistorianConfig(
                 settings.getCollectorToken(),
+                settings.getHostOverride(),
+                settings.getPortOverride(),
                 settings.isPlainText(),
                 settings.isSkipTlsVerification(),
                 settings.getCustomCaCert(),
