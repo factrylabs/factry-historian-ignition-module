@@ -94,6 +94,9 @@ public class FactryQueryEngine extends AbstractQueryEngine {
      */
     long maxRawPoints = ModuleProperties.getRawQueryMaxPoints();
 
+    /** Most points an aggregated read returns over all pens. */
+    long maxAggregatedPoints = Long.MAX_VALUE;
+
     /**
      * Points per series per raw-query page. About 20 bytes per numeric point on the wire, so a page
      * of 10 pens stays near 4 MB, well under the 64 MiB message limit.
