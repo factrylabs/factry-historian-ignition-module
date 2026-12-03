@@ -409,6 +409,11 @@ public class FactryGrpcClient {
      *
      * @return true if the server responds
      */
+    /** Stub: OK or UNAVAILABLE, without Factry's answer yet. */
+    public Status checkConnection() {
+        return testConnection() ? Status.OK : Status.UNAVAILABLE;
+    }
+
     public boolean testConnection() {
         channelLock.readLock().lock();
         try {

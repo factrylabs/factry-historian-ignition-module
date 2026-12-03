@@ -70,6 +70,11 @@ final class WriteHealth {
         prefix = "Historian '" + historianName + "': ";
     }
 
+    /** Stub: only whether the check passed counts yet. */
+    void connectionChecked(io.grpc.Status check) {
+        connectionChecked(check.isOk());
+    }
+
     /**
      * A failed check restarts the status's count of failed writes, so after an outage they are
      * judged afresh. What was logged stays, and the totals keep counting, until a write is stored.
