@@ -10,6 +10,7 @@ import io.factry.historian.proto.CreatePointsReply;
 import io.factry.historian.proto.GetAssetPropertiesRequest;
 import io.factry.historian.proto.GetCollectorsRequest;
 import io.factry.historian.proto.GetMeasurementsByFilterRequest;
+import io.factry.historian.proto.GetTimeseriesDatabasesRequest;
 import io.factry.historian.proto.GetAssetsRequest;
 import io.factry.historian.proto.HealthUpdate;
 import io.factry.historian.proto.HealthUpdateReply;
@@ -17,14 +18,23 @@ import io.factry.historian.proto.HealthUpdates;
 import com.google.protobuf.Empty;
 import com.google.protobuf.Struct;
 import io.factry.historian.proto.HistorianGrpc;
+import io.factry.historian.proto.HistorianInfo;
 import io.factry.historian.proto.MeasurementRequest;
 import io.factry.historian.proto.Measurements;
+import io.factry.historian.proto.MigrateMeasurementSettings;
+import io.factry.historian.proto.MigrationRequest;
 import io.factry.historian.proto.Points;
 import io.factry.historian.proto.QueryTimeseriesRequest;
 import io.factry.historian.proto.QueryTimeseriesResponse;
 import io.factry.historian.proto.RegisterCollectorSchema;
+import io.factry.historian.proto.TimeseriesDatabases;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
@@ -54,13 +64,23 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class FactryGrpcClient {
     private static final Logger logger = LoggerFactory.getLogger(FactryGrpcClient.class);
+    /**
+     * Largest answer the client accepts. grpc-java defaults to 4 MiB, which a day of 1-second data
+     * for a few pens already passes. Factry Historian sends up to its GRPC_MAX_MESSAGE_SIZE, 64 MiB
+     * by default, so accept the same.
+     */
+    static final int MAX_INBOUND_MESSAGE_BYTES = 64 * 1024 * 1024;
     private static final Metadata.Key<String> COLLECTOR_UUID_KEY =
             Metadata.Key.of("collectoruuid", Metadata.ASCII_STRING_MARSHALLER);
     private static final Metadata.Key<String> AUTHORIZATION_KEY =
             Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
 
     private static final long WRITE_DEADLINE_SECONDS = ModuleProperties.getWriteDeadlineSeconds();
+    private static final long READ_DEADLINE_SECONDS = ModuleProperties.getReadDeadlineSeconds();
+    private static final long CALL_DEADLINE_SECONDS = ModuleProperties.getCallDeadlineSeconds();
+    private static final long SHUTDOWN_GRACE_SECONDS = ModuleProperties.getShutdownGraceSeconds();
     private static final String CA_CERT_RESOURCE = "factry-historian-ca.crt";
+    private static final String FRAME_LOGGER = "io.grpc.netty.shaded.io.grpc.netty.NettyClientHandler";
 
     /**
      * Guards channel/stub access during reconfiguration.
@@ -71,12 +91,26 @@ public class FactryGrpcClient {
     private volatile ManagedChannel channel;
     private volatile HistorianGrpc.HistorianBlockingStub blockingStub;
     private volatile boolean connected = true;
+    private volatile String collectorUUID;
 
     public FactryGrpcClient(String host, int port, String collectorUUID, String token,
                             boolean useTls, boolean skipTlsVerification, String customCaCert) {
+        keepTokenOutOfFrameLog();
         buildChannel(host, port, collectorUUID, token, useTls, skipTlsVerification, customCaCert);
         logger.info("gRPC client created ({}), target={}:{}, collectorUUID={}",
                 tlsLabel(useTls, skipTlsVerification), host, port, collectorUUID);
+    }
+
+    /**
+     * Netty's HTTP/2 frame logger writes every request header at DEBUG, the collector token
+     * included. Giving it its own INFO level stops a broad io.grpc or root DEBUG from reaching it.
+     * A level an admin set on this exact logger is kept: then the frames are wanted.
+     */
+    static void keepTokenOutOfFrameLog() {
+        if (LoggerFactory.getLogger(FRAME_LOGGER) instanceof ch.qos.logback.classic.Logger frameLogger
+                && frameLogger.getLevel() == null) {
+            frameLogger.setLevel(ch.qos.logback.classic.Level.INFO);
+        }
     }
 
     public CreatePointsReply createPoints(Points points) {
@@ -103,7 +137,9 @@ public class FactryGrpcClient {
         logger.debug("Sending GetMeasurements");
         channelLock.readLock().lock();
         try {
-            return blockingStub.getMeasurements(request);
+            return blockingStub
+                    .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getMeasurements(request);
         } finally {
             channelLock.readLock().unlock();
         }
@@ -117,7 +153,35 @@ public class FactryGrpcClient {
         logger.debug("Sending GetMeasurementsByFilter");
         channelLock.readLock().lock();
         try {
-            return blockingStub.getMeasurementsByFilter(request);
+            return blockingStub
+                    .withDeadlineAfter(READ_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getMeasurementsByFilter(request);
+        } finally {
+            channelLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Same call as {@link #getMeasurementsByFilter}, bounded by the write deadline. For the small
+     * single-name lookups on the store-and-forward path, so a Factry that accepts the connection
+     * but never answers cannot block the write. Not for the full cache refresh, which pages
+     * through every measurement and can take longer.
+     */
+    public Measurements getMeasurementsByFilterWithDeadline(GetMeasurementsByFilterRequest request) {
+        logger.debug("Sending GetMeasurementsByFilter with deadline");
+        channelLock.readLock().lock();
+        try {
+            Measurements reply = blockingStub
+                    .withDeadlineAfter(WRITE_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getMeasurementsByFilter(request);
+            connected = true;
+            return reply;
+        } catch (StatusRuntimeException e) {
+            Status.Code code = e.getStatus().getCode();
+            if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED) {
+                connected = false;
+            }
+            throw e;
         } finally {
             channelLock.readLock().unlock();
         }
@@ -127,7 +191,9 @@ public class FactryGrpcClient {
         logger.debug("Sending QueryTimeseries for {} measurements", request.getMeasurementUUIDsCount());
         channelLock.readLock().lock();
         try {
-            return blockingStub.queryTimeseries(request);
+            return blockingStub
+                    .withDeadlineAfter(READ_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .queryTimeseries(request);
         } finally {
             channelLock.readLock().unlock();
         }
@@ -137,7 +203,9 @@ public class FactryGrpcClient {
         logger.debug("Sending GetAssets");
         channelLock.readLock().lock();
         try {
-            return blockingStub.getAssets(GetAssetsRequest.newBuilder().build());
+            return blockingStub
+                    .withDeadlineAfter(READ_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getAssets(GetAssetsRequest.newBuilder().build());
         } finally {
             channelLock.readLock().unlock();
         }
@@ -147,7 +215,9 @@ public class FactryGrpcClient {
         logger.debug("Sending GetAssetProperties for {} assets", request.getAssetUUIDsCount());
         channelLock.readLock().lock();
         try {
-            return blockingStub.getAssetProperties(request);
+            return blockingStub
+                    .withDeadlineAfter(READ_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getAssetProperties(request);
         } finally {
             channelLock.readLock().unlock();
         }
@@ -157,7 +227,22 @@ public class FactryGrpcClient {
         logger.debug("Sending GetCollectors");
         channelLock.readLock().lock();
         try {
-            return blockingStub.getCollectors(GetCollectorsRequest.newBuilder().build());
+            return blockingStub
+                    .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getCollectors(GetCollectorsRequest.newBuilder().build());
+        } finally {
+            channelLock.readLock().unlock();
+        }
+    }
+
+    /** Factry's time-series databases: one per Site when several Sites share an organisation. */
+    public TimeseriesDatabases getTimeseriesDatabases() {
+        logger.debug("Sending GetTimeseriesDatabases");
+        channelLock.readLock().lock();
+        try {
+            return blockingStub
+                    .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getTimeseriesDatabases(GetTimeseriesDatabasesRequest.getDefaultInstance());
         } finally {
             channelLock.readLock().unlock();
         }
@@ -167,7 +252,9 @@ public class FactryGrpcClient {
         logger.debug("Sending RegisterCollector");
         channelLock.readLock().lock();
         try {
-            return blockingStub.registerCollector(schema);
+            return blockingStub
+                    .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .registerCollector(schema);
         } finally {
             channelLock.readLock().unlock();
         }
@@ -177,7 +264,9 @@ public class FactryGrpcClient {
         logger.debug("Sending UpdateHealth");
         channelLock.readLock().lock();
         try {
-            return blockingStub.updateHealth(updates);
+            return blockingStub
+                    .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .updateHealth(updates);
         } finally {
             channelLock.readLock().unlock();
         }
@@ -187,7 +276,58 @@ public class FactryGrpcClient {
         logger.debug("Sending UpdateCollectorState");
         channelLock.readLock().lock();
         try {
-            blockingStub.updateCollectorState(state);
+            blockingStub
+                    .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .updateCollectorState(state);
+        } finally {
+            channelLock.readLock().unlock();
+        }
+    }
+
+    /** The UUID of the collector this client writes as. */
+    public String getCollectorUUID() {
+        return collectorUUID;
+    }
+
+    /**
+     * Replaces the settings of these measurements, each with the whole Struct given, with
+     * MigrateSettings. That call also replaces the collector's own settings with its field 1, and
+     * an unset field 1 wipes them (checked live on Factry v8.2.3 and v8.3.1), so the collector's
+     * current settings are read with GetCollector just before and sent along unchanged.
+     */
+    public void migrateMeasurementSettings(List<MigrateMeasurementSettings> settings) {
+        logger.debug("Sending MigrateSettings for {} measurements", settings.size());
+        channelLock.readLock().lock();
+        try {
+            Struct collectorSettings = blockingStub
+                    .withDeadlineAfter(WRITE_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getCollector(Empty.getDefaultInstance())
+                    .getSettings();
+            blockingStub
+                    .withDeadlineAfter(WRITE_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .migrateSettings(MigrationRequest.newBuilder()
+                            .setSettings(collectorSettings)
+                            .addAllMeasurementSettings(settings)
+                            .build());
+        } catch (StatusRuntimeException e) {
+            Status.Code code = e.getStatus().getCode();
+            if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED) {
+                connected = false;
+            }
+            throw e;
+        } finally {
+            channelLock.readLock().unlock();
+        }
+    }
+
+    /** Factry's version, among others. */
+    public HistorianInfo getInfo() {
+        logger.debug("Sending GetInfo");
+        channelLock.readLock().lock();
+        try {
+            return blockingStub
+                    .withDeadlineAfter(WRITE_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getInfo(Empty.getDefaultInstance());
         } finally {
             channelLock.readLock().unlock();
         }
@@ -220,7 +360,7 @@ public class FactryGrpcClient {
     public void reconfigure(String host, int port, String collectorUUID, String token,
                             boolean useTls, boolean skipTlsVerification, String customCaCert) {
         logger.info("Reconfiguring gRPC client: {}:{}", host, port);
-        channelLock.writeLock().lock();
+        lockChannel();
         try {
             shutdownChannel();
             buildChannel(host, port, collectorUUID, token, useTls, skipTlsVerification, customCaCert);
@@ -258,6 +398,7 @@ public class FactryGrpcClient {
                 }
                 this.channel = NettyChannelBuilder.forAddress(host, port)
                         .sslContext(sslBuilder.build())
+                        .maxInboundMessageSize(MAX_INBOUND_MESSAGE_BYTES)
                         .build();
             } catch (SSLException e) {
                 throw new RuntimeException("Failed to create TLS-enabled gRPC channel", e);
@@ -265,16 +406,31 @@ public class FactryGrpcClient {
         } else {
             this.channel = NettyChannelBuilder.forAddress(host, port)
                     .usePlaintext()
+                    .maxInboundMessageSize(MAX_INBOUND_MESSAGE_BYTES)
                     .build();
         }
 
+        this.collectorUUID = collectorUUID;
         Metadata headers = new Metadata();
         headers.put(COLLECTOR_UUID_KEY, collectorUUID);
         headers.put(AUTHORIZATION_KEY, "Bearer " + token);
 
         this.blockingStub = HistorianGrpc.newBlockingStub(channel)
-                .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
+                .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers), FRAME_LOG_GUARD);
     }
+
+    /**
+     * Checks the frame logger before every call: a logback reload (a scan, or levels reset on the
+     * Logs page) clears its level, and the next call would log the token again.
+     */
+    private static final ClientInterceptor FRAME_LOG_GUARD = new ClientInterceptor() {
+        @Override
+        public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+                MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+            keepTokenOutOfFrameLog();
+            return next.newCall(method, callOptions);
+        }
+    };
 
     /**
      * Build a TrustManagerFactory that trusts the JVM's default (system/public) CAs plus the
@@ -369,12 +525,31 @@ public class FactryGrpcClient {
     }
 
     public void shutdown() {
-        channelLock.writeLock().lock();
+        lockChannel();
         try {
             shutdownChannel();
         } finally {
             channelLock.writeLock().unlock();
         }
+    }
+
+    /**
+     * Takes the write lock. Running calls hold the read lock, so this waits for them, but only for
+     * the grace period: then it cancels them, so a Factry that never answers cannot hold up a
+     * settings save or gateway shutdown until the calls time out. A cancelled call fails with
+     * UNAVAILABLE, which store and forward retries.
+     */
+    private void lockChannel() {
+        try {
+            if (channelLock.writeLock().tryLock(SHUTDOWN_GRACE_SECONDS, TimeUnit.SECONDS)) {
+                return;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        logger.warn("gRPC calls still running after {} s, cancelling them", SHUTDOWN_GRACE_SECONDS);
+        channel.shutdownNow();
+        channelLock.writeLock().lock();
     }
 
     /** Shuts down the channel. Caller must hold the write lock. */
@@ -396,6 +571,15 @@ public class FactryGrpcClient {
         return channel.isShutdown();
     }
 
+    /** Whether {@code e} says Factry could not be reached in time: UNAVAILABLE or DEADLINE_EXCEEDED. */
+    static boolean isConnectionError(Throwable e) {
+        if (!(e instanceof StatusRuntimeException)) {
+            return false;
+        }
+        Status.Code code = ((StatusRuntimeException) e).getStatus().getCode();
+        return code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED;
+    }
+
     public boolean isConnected() {
         return connected;
     }
@@ -410,18 +594,36 @@ public class FactryGrpcClient {
      * @return true if the server responds
      */
     public boolean testConnection() {
+        return checkConnection().isOk();
+    }
+
+    /**
+     * {@link #testConnection()}, with Factry's answer: OK, or why not (unreachable, a refused
+     * token, a deleted collector), for the profile status.
+     */
+    public Status checkConnection() {
         channelLock.readLock().lock();
         try {
             blockingStub.withDeadlineAfter(5, TimeUnit.SECONDS)
                     .getMeasurements(MeasurementRequest.newBuilder().build());
             connected = true;
-            return true;
+            return Status.OK;
         } catch (Exception e) {
             connected = false;
             logger.debug("Connection test failed: {}", e.getMessage());
-            return false;
+            return Status.fromThrowable(e);
         } finally {
             channelLock.readLock().unlock();
         }
+    }
+
+    /**
+     * Whether Factry says the collector of the token was deleted. Factry v8.2.3 answers every
+     * call with NOT_FOUND "collector is deleted" then; there is no distinct code for it.
+     */
+    static boolean isCollectorDeleted(Status status) {
+        return status.getCode() == Status.Code.NOT_FOUND
+                && status.getDescription() != null
+                && status.getDescription().contains("collector is deleted");
     }
 }
