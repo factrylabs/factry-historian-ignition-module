@@ -156,6 +156,9 @@ final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements 
             for (Map.Entry<String, List<Pt>> e : byStatus.entrySet()) {
                 List<Pt> pts = e.getValue();
                 pts.sort(Comparator.comparingLong(Pt::ts));
+                if (request.getDesc()) {
+                    Collections.reverse(pts);
+                }
                 int from = (int) Math.min(pts.size(),
                         request.hasOffset() && !ignoreOffset ? request.getOffset() : 0);
                 int to = request.hasLimit() ? (int) Math.min(pts.size(), from + request.getLimit()) : pts.size();
