@@ -399,6 +399,12 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             // the second pen's points go back in time and the dataset gets rows out of order, with
             // the first pen's last value carried into them.
             merged.sort(Comparator.comparingLong(RawPt::ts));
+            // Ignition can cap a raw read at returnSize points. Like Ignition's own historians, it
+            // counts points across all pens and keeps the first ones in time.
+            Integer returnSize = options.getReturnSize().filter(n -> n > 0).orElse(null);
+            if (returnSize != null && merged.size() > returnSize) {
+                merged = merged.subList(0, returnSize);
+            }
 
             int totalPoints = 0;
             for (RawPt p : merged) {
