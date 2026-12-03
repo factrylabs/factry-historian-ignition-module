@@ -133,7 +133,7 @@ class MeasurementCacheTrafficTest {
 
         assertEquals(0, factry.fullLoads);
         assertEquals(2, factry.lookups, "one for 'New[0]', one for its array 'New'");
-        assertEquals("uuid-new", cache.getMeasurementByName("default/Line/New").getUuid());
+        assertEquals("uuid-new", cache.cachedForRead("default/Line/New").getUuid());
     }
 
     private static QueryTimeseriesResponse onePoint(String uuid, long ts, double value) {
