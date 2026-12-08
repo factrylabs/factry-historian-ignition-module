@@ -176,10 +176,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         scheduledExecutor.scheduleWithFixedDelay(
                 this::sendHealthUpdate, 0, 30, TimeUnit.SECONDS);
 
-        // Check the connection and pause or resume the S&F sink on a schedule. getStatus() is
-        // only called when someone opens the gateway UI, so it cannot be what resumes forwarding.
-        scheduledExecutor.scheduleWithFixedDelay(
-                this::checkConnection, STATUS_CHECK_MS, STATUS_CHECK_MS, TimeUnit.MILLISECONDS);
+        scheduleConnectionCheck(scheduledExecutor, STATUS_CHECK_MS);
 
         // Prime the status cache now that the connection has just been exercised
         // (registerCollector + cache refresh above), so the gateway UI shows the
@@ -431,6 +428,20 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         } catch (Exception e) {
             logger.warn("Failed to refresh measurement cache: " + e.getMessage());
         }
+    }
+
+    /**
+     * Checks the connection every {@code periodMs} and pauses or resumes the S&F sink to match.
+     * getStatus() is only called when someone opens the gateway UI, so it cannot be what resumes
+     * forwarding. Package-private so a test can run the check without Ignition's store and forward.
+     */
+    void scheduleConnectionCheck(ScheduledExecutorService executor, long periodMs) {
+        executor.scheduleWithFixedDelay(this::checkConnection, periodMs, periodMs, TimeUnit.MILLISECONDS);
+    }
+
+    /** Sets the S&F sink the connection check pauses and resumes; onStartup creates the real one. */
+    void useSink(TagHistoryDataSinkBridge sink) {
+        this.dataSinkBridge = sink;
     }
 
     @Override
