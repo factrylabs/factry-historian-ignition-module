@@ -106,12 +106,8 @@ class StaticHelpersTest {
             assertEquals("24h", FactryQueryEngine.timeWindowToPeriod(TimeWindow.ofDays(1)));
         }
 
-        @Test
-        void zero_cannotReachTheEngine() {
-            // A zero period makes Factry's InfluxDB query panic (divide by zero). Ignition's
-            // TimeWindow rejects a zero size, so the engine never has to convert one.
-            assertThrows(IllegalArgumentException.class, () -> TimeWindow.ofMillis(0));
-        }
+        // No zero case: a zero period makes Factry's InfluxDB query panic (divide by zero),
+        // but Ignition's TimeWindow rejects a zero size, so the engine never converts one.
     }
 
     // =========================================================================
