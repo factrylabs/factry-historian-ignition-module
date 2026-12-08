@@ -87,6 +87,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
                 .setBuildVersion(FactryHistorianModule.MODULE_VERSION)
                 .setBuildOs(System.getProperty("os.name", "unknown"))
                 .setBuildArch(System.getProperty("os.arch", "unknown"))
+                .setMeasurementSettingsSchema(MeasurementSettingsSchema.build())
                 .build();
     }
 
