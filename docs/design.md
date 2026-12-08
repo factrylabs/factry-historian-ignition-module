@@ -135,7 +135,7 @@ The single point of contact with Factry. Wraps a gRPC `ManagedChannel` and expos
 | `getInfo()` | `GetInfo` | Factry's version, checked before `MigrateSettings` |
 | `queryTimeseries(QueryTimeseriesRequest)` | `QueryTimeseries` | Read raw or aggregated data |
 | `getAssets()` | `GetAssets` | List all assets |
-| `testConnection()` | `GetMeasurements` (lightweight) | Connection health check |
+| `testConnection()` | `GetCollector` (5 s deadline) | Connection and token check; not `GetMeasurements`, which is too slow on large sites |
 
 **Key design points:**
 - **TLS modes**: plain text, TLS with bundled CA cert, TLS with insecure trust (skip verification), fallback to system trust store
@@ -145,6 +145,7 @@ The single point of contact with Factry. Wraps a gRPC `ManagedChannel` and expos
 - **Auth headers**: every call includes `collectoruuid` + `authorization: Bearer <token>` metadata
 - **Read/write lock**: prevents race conditions during `reconfigure()` — old channel is shut down and replaced atomically. `reconfigure()` and `shutdown()` wait at most 3 s for running calls, then cancel them
 - **Reconfiguration**: `handleSettingsChange()` calls `reconfigure()` to swap the channel without restarting the module
+- **Dead connections**: no keepalive pings, because Factry closes a connection that pings without a call running (`too_many_pings`). When `testConnection()` times out, the channel drops its connection with `enterIdle()` so the next call opens a new one
 
 ### `MeasurementCache.java`
 

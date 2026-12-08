@@ -356,6 +356,10 @@ public class FactryGrpcClient {
         }
     }
 
+    // No gRPC keepalive pings. Factry's server keeps the grpc-go defaults: a ping while no call is
+    // running counts as abuse, and after three it closes the connection with "too_many_pings"
+    // (seen on v8.2.3 with pings every 30 s and every 5 minutes). enterIdle() in testConnection()
+    // deals with connections the network dropped.
     private void buildChannel(String host, int port, String collectorUUID, String token,
                               boolean useTls, boolean skipTlsVerification, String customCaCert) {
         if (useTls) {
@@ -574,9 +578,14 @@ public class FactryGrpcClient {
     }
 
     /**
-     * Test connectivity by making a lightweight gRPC call.
+     * Test connectivity and the collector token with GetCollector.
+     * <p>
+     * Not GetMeasurements: that returns every measurement of the collector, which on a slow
+     * link or a large site does not fit in the deadline, so the check would fail forever and
+     * store and forward would never resume. GetCollector returns one small record and still
+     * fails when Factry rejects the token.
      *
-     * @return true if the server responds
+     * @return true if the server answers for this collector
      */
     public boolean testConnection() {
         return checkConnection().isOk();
@@ -590,11 +599,18 @@ public class FactryGrpcClient {
         channelLock.readLock().lock();
         try {
             blockingStub.withDeadlineAfter(5, TimeUnit.SECONDS)
-                    .getMeasurements(MeasurementRequest.newBuilder().build());
+                    .getCollector(Empty.getDefaultInstance());
             connected = true;
             return Status.OK;
         } catch (Exception e) {
             connected = false;
+            if (e instanceof StatusRuntimeException sre
+                    && sre.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED) {
+                // A connection the network dropped without closing it (firewall or NAT timeout)
+                // still looks ready, and every call on it times out until TCP gives up, about
+                // 16 minutes on Linux. Drop it, so the next call opens a new connection.
+                channel.enterIdle();
+            }
             logger.debug("Connection test failed: {}", e.getMessage());
             return Status.fromThrowable(e);
         } finally {
