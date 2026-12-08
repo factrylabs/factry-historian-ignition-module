@@ -275,6 +275,21 @@ class AnalogFillTest {
     }
 
     @Test
+    void aRangeOverTheRawLimit_keepsTheStepInBucketsWithSamples() throws Exception {
+        String u = factry.addMeasurement("default/out", "number", "Float8");
+        factry.add(u, T0 + 11_000, 11, "Good");
+        factry.add(u, T0 + 71_000, 71, "Good");
+        FactryQueryEngine engine = engine();
+        engine.linearRawLimit = 2;
+        WideHistoryQuery.Dataset ds = WideHistoryQuery.wide(engine, T0, T0 + 72_000, 6, AggregationMode.Average,
+                FillMode.DERIVED, "out");
+        assertNull(ds.error, ds::toString);
+        // Too many samples to read raw: the empty buckets still get the line, from one-sample
+        // reads, and the buckets with samples keep Factry's twa.
+        assertEquals(List.of(11.0, 18.0, 30.0, 42.0, 54.0, 16.0), values(ds));
+    }
+
+    @Test
     void theAverageOfABucketNextToBadTime_staysAsItWas() throws Exception {
         String u = factry.addMeasurement("default/out", "number", "Float8");
         factry.add(u, T0, 0, "Good");

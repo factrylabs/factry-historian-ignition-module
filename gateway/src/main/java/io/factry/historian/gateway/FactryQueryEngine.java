@@ -711,7 +711,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                 at[i] = b + (Math.min(b + periodMs, endMs) - b) / 2;
                 empty[i] = column[i] != null && !withSamples.contains(b);
             }
-            fillLinear(uuid, at, empty, startMs, rangeEndMs, periodMs, null, new Object[][]{column});
+            fillLinearAverage(uuid, at, empty, startMs, rangeEndMs, periodMs, null, column);
         }
         int count = 0;
         for (int i = 0; i < column.length; i++) {
@@ -1051,19 +1051,9 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         long from = startMs + Math.max(0, firstRun[0] - 1) * periodMs;
         long lastEnd = Math.min(startMs + (lastRun[1] + 1) * periodMs, endMs);
         long to = Math.min(lastEnd + periodMs, endMs);
-        List<BucketFill.Sample> samples = new ArrayList<>();
-        if (to > from) {
-            QueryTimeseriesResponse reply = grpcClient.queryTimeseries(withRange(QueryTimeseriesRequest.newBuilder()
-                    .addMeasurementUUIDs(uuid).addGroupBy("status").setLimit(linearRawLimit), from, to).build());
-            for (Series series : reply.getSeriesList()) {
-                if (series.getDataPointsCount() >= linearRawLimit) {
-                    return null;
-                }
-                boolean isGood = isGoodStatus(seriesStatus(series));
-                for (SeriesPoint pt : series.getDataPointsList()) {
-                    samples.add(new BucketFill.Sample(pt.getTimestamp(), protoValueToJava(pt.getValue()), isGood));
-                }
-            }
+        List<BucketFill.Sample> samples = to > from ? rawSamples(uuid, from, to) : new ArrayList<>();
+        if (samples == null) {
+            return null;
         }
         if (firstRun[0] == 0) {
             samples.addAll(before != null ? before : samplesBefore(uuid, startMs));
@@ -1136,6 +1126,137 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         }
         double from = va.doubleValue();
         return from + (vb.doubleValue() - from) * (ts - a.ts()) / (b.ts() - a.ts());
+    }
+
+    /**
+     * An analog pen's Average, as Ignition's own historians average an analog tag: every bucket
+     * on the line through the samples. A bucket without samples gets the line at {@code at}, as
+     * {@link #fillLinear} gives it. A bucket with samples gets the time-weighted average of the
+     * line through the sample before it, its own samples and the sample after it
+     * ({@link #averageOnLine}), where Factry's twa holds each value up to the next sample.
+     *
+     * <p>The samples: one raw read of the range (limit {@link #linearRawLimit} per status), the
+     * samples before it, and after a past range the first after it up to now. When the range
+     * holds more, the buckets with samples keep the twa and {@link #fillLinear} reads around the
+     * empty ones, as before. A failed read keeps the twa throughout.
+     *
+     * @param column the twa per bucket, null where Bad; replaced in place
+     */
+    private void fillLinearAverage(String uuid, long[] at, boolean[] empty, long startMs, long rangeEndMs,
+                                   long periodMs, List<BucketFill.Sample> before, Object[] column) {
+        long nowMs = now.getAsLong();
+        long endMs = Math.min(rangeEndMs, nowMs);
+        boolean withSamples = false;
+        for (int i = 0; i < column.length; i++) {
+            withSamples |= column[i] != null && !empty[i];
+        }
+        List<BucketFill.Sample> samples = null;
+        if (withSamples) {
+            try {
+                samples = rawSamples(uuid, startMs, endMs);
+                if (samples != null) {
+                    samples.addAll(before != null ? before : samplesBefore(uuid, startMs));
+                    if (rangeEndMs < nowMs) {
+                        samples.addAll(edgeSamples(uuid, rangeEndMs, nowMs, false));
+                    }
+                }
+            } catch (RuntimeException e) {
+                if (!linearReadFailureLogged) {
+                    linearReadFailureLogged = true;
+                    logger.debug("Could not read the samples of " + uuid
+                            + "; its Average holds the value between samples instead (logged once)", e);
+                }
+                return;
+            }
+        }
+        if (samples == null) {
+            fillLinear(uuid, at, empty, startMs, rangeEndMs, periodMs, before, new Object[][]{column});
+            return;
+        }
+        samples.sort(Comparator.comparingLong(BucketFill.Sample::ts));
+        int first = 0;
+        for (int i = 0; i < column.length; i++) {
+            long b = startMs + i * periodMs;
+            if (column[i] == null || b >= endMs) {
+                continue;
+            }
+            long bucketEnd = Math.min(b + periodMs, endMs);
+            while (first < samples.size() && samples.get(first).ts() < b) {
+                first++;
+            }
+            int after = first;
+            while (after < samples.size() && samples.get(after).ts() < bucketEnd) {
+                after++;
+            }
+            BucketFill.Sample previous = first > 0 ? samples.get(first - 1) : null;
+            BucketFill.Sample next = after < samples.size() ? samples.get(after) : null;
+            Double v = empty[i] ? lineAt(at[i], previous, next)
+                    : averageOnLine(b, bucketEnd, previous, samples.subList(first, after), next);
+            if (v != null) {
+                column[i] = v;
+            }
+        }
+    }
+
+    /**
+     * The time-weighted average over [{@code from}, {@code to}) of the line through
+     * {@code previous}, {@code in} and {@code next}, any of which may be missing. Before the
+     * first sample there is no value, as in Factry's twa, and after the last one its value holds.
+     * Null when one of them is not a Good number (the twa holds the last Good value through Bad
+     * time, as before), or when no line crosses the bucket (the twa is then already right).
+     */
+    static Double averageOnLine(long from, long to, BucketFill.Sample previous, List<BucketFill.Sample> in,
+                                BucketFill.Sample next) {
+        List<BucketFill.Sample> points = new ArrayList<>();
+        if (previous != null) {
+            points.add(previous);
+        }
+        points.addAll(in);
+        if (next != null) {
+            points.add(next);
+        }
+        for (BucketFill.Sample s : points) {
+            if (!s.good() || !(s.value() instanceof Number)) {
+                return null;
+            }
+        }
+        double sum = 0;
+        long covered = 0;
+        boolean line = false;
+        for (int k = 0; k < points.size(); k++) {
+            BucketFill.Sample a = points.get(k);
+            BucketFill.Sample b = k + 1 < points.size() ? points.get(k + 1) : null;
+            long segmentStart = Math.max(a.ts(), from);
+            long segmentEnd = b == null ? to : Math.min(b.ts(), to);
+            if (segmentEnd <= segmentStart) {
+                continue;
+            }
+            if (b == null) {
+                sum += ((Number) a.value()).doubleValue() * (segmentEnd - segmentStart);
+            } else {
+                sum += (lineAt(segmentStart, a, b) + lineAt(segmentEnd, a, b)) / 2 * (segmentEnd - segmentStart);
+                line = true;
+            }
+            covered += segmentEnd - segmentStart;
+        }
+        return line ? sum / covered : null;
+    }
+
+    /** The raw samples in [from, to), of every status; null when one status has {@link #linearRawLimit} or more. */
+    private List<BucketFill.Sample> rawSamples(String uuid, long fromMs, long toMs) {
+        QueryTimeseriesResponse reply = grpcClient.queryTimeseries(withRange(QueryTimeseriesRequest.newBuilder()
+                .addMeasurementUUIDs(uuid).addGroupBy("status").setLimit(linearRawLimit), fromMs, toMs).build());
+        List<BucketFill.Sample> samples = new ArrayList<>();
+        for (Series series : reply.getSeriesList()) {
+            if (series.getDataPointsCount() >= linearRawLimit) {
+                return null;
+            }
+            boolean isGood = isGoodStatus(seriesStatus(series));
+            for (SeriesPoint pt : series.getDataPointsList()) {
+                samples.add(new BucketFill.Sample(pt.getTimestamp(), protoValueToJava(pt.getValue()), isGood));
+            }
+        }
+        return samples;
     }
     /**
      * Whether a bucket's value is right. With several Good statuses in one bucket ("Good",
