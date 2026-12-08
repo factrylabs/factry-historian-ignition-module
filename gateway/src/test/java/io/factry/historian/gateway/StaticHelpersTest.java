@@ -244,4 +244,45 @@ class StaticHelpersTest {
             assertFalse(req.hasTags());
         }
     }
+
+    // =========================================================================
+    // FactryQueryEngine.periodMillis and the requests per bucket
+    // =========================================================================
+
+    @Nested
+    class Buckets {
+
+        @Test
+        void periodMillis_readsThePeriodFactryGets() {
+            // The module cuts buckets of this length; Factry makes them from the period string.
+            assertEquals(3_600_000, FactryQueryEngine.periodMillis("1h"));
+            assertEquals(90_000, FactryQueryEngine.periodMillis("1m30s"));
+            assertEquals(600, FactryQueryEngine.periodMillis("600ms"));
+            assertEquals(1_500, FactryQueryEngine.periodMillis("1s500ms"));
+            assertEquals(86_400_000, FactryQueryEngine.periodMillis("24h"));
+            assertThrows(IllegalArgumentException.class, () -> FactryQueryEngine.periodMillis(""));
+        }
+
+        @Test
+        void bucketStatus_isLastPerStatusWithoutFill() {
+            QueryTimeseriesRequest req = FactryQueryEngine.bucketStatusRequest("u1", "10m").build();
+
+            assertEquals("last", req.getAggregation().getName());
+            assertEquals("10m", req.getAggregation().getPeriod());
+            assertEquals("none", req.getAggregation().getFillType());
+            assertEquals(List.of("status"), req.getGroupByList());
+        }
+
+        @Test
+        void sampleBefore_isTheLatestSamplePerStatusBeforeStart() {
+            // Factry's end is exclusive and its limit applies per series.
+            QueryTimeseriesRequest req = FactryQueryEngine.sampleBeforeRequest("u1", 5_000);
+
+            assertEquals(5_000, req.getEnd().getSeconds() * 1000);
+            assertTrue(req.getDesc());
+            assertEquals(1, req.getLimit());
+            assertEquals(List.of("status"), req.getGroupByList());
+            assertFalse(req.hasAggregation());
+        }
+    }
 }

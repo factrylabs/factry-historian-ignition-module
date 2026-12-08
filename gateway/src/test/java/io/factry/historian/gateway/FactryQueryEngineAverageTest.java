@@ -202,4 +202,65 @@ class FactryQueryEngineAverageTest {
 
         assertValues(Map.of(t("08:00"), 0.5), rec.values());
     }
+
+    @Test
+    void rangeStartingAfterNow_isBad() {
+        String u = factry.addMeasurement("default/a", "number");
+        factry.add(u, t("07:00"), 100, "Good");
+        FactryQueryEngine engine = engine();
+        engine.now = () -> t("07:30");
+
+        Recorder rec = average(engine, "a", t("08:00"), t("09:00"), TimeWindow.ofMinutes(10));
+
+        assertEquals(Map.of(), rec.values());
+        assertEquals(6, rec.bad().size());
+    }
+
+    @Test
+    void beforeTheFirstSampleAndAfterNow_readAsBadThroughIgnitionsQueryPath() throws Exception {
+        // Ignition fills a bucket without a point from its neighbour, marked Good: here the
+        // value 100 would show before it was ever stored and after now.
+        long t0 = t("10:38");
+        String u = factry.addMeasurement("default/out", "number");
+        factry.add(u, t0 + 20_000, 100, "Good");
+        FactryQueryEngine engine = engine();
+        engine.now = () -> t0 + 40_000;
+
+        WideHistoryQuery.Dataset ds = WideHistoryQuery.wide(engine, t0, t0 + 60_000, 6,
+                AggregationMode.Average, "out");
+
+        assertNull(ds.error, ds::toString);
+        assertEquals(6, ds.rows.size(), ds::toString);
+        for (int r = 0; r < 6; r++) {
+            boolean good = r == 2 || r == 3; // 10:38:20 to now (10:38:40)
+            assertEquals(good, ds.qualities.get(r)[1].isGood(), "row " + r + "\n" + ds);
+            Object v = ds.rows.get(r)[1];
+            if (good) {
+                assertEquals(100.0, ((Number) v).doubleValue(), 1e-9, ds::toString);
+            }
+        }
+    }
+
+    @Test
+    void badBuckets_streamToThePowerChartsJson() throws Exception {
+        // The Power Chart streams history through StreamingDatasetJsonWriter on a strict
+        // JsonWriter, which throws at a NaN and cuts the response off.
+        long t0 = t("10:38") + 5_911;
+        String u = factry.addMeasurement("default/out", "number");
+        factry.add(u, t0 + 15_000, 100, "Good");
+        FactryQueryEngine engine = engine();
+        engine.now = () -> t0 + 40_000;
+        java.io.StringWriter json = new java.io.StringWriter();
+        List<Exception> errors = new ArrayList<>();
+        com.inductiveautomation.ignition.common.StreamingDatasetJsonWriter sink =
+                new com.inductiveautomation.ignition.common.StreamingDatasetJsonWriter(
+                        new com.inductiveautomation.ignition.common.gson.stream.JsonWriter(json), errors::add);
+
+        WideHistoryQuery.wide(sink, engine, t0, t0 + 60_000, 6, AggregationMode.Average,
+                com.inductiveautomation.ignition.common.FillMode.NONE, "out");
+
+        assertEquals(List.of(), errors, json::toString);
+        assertTrue(json.toString().endsWith("}"), json::toString);
+        assertTrue(!json.toString().contains("NaN"), json::toString);
+    }
 }
