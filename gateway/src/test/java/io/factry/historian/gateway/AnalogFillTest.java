@@ -94,8 +94,12 @@ class AnalogFillTest {
 
     /** The line at each empty bucket's end, stamped at its start, as Ignition draws it. */
     private static final List<Object> LINE = List.of(0.0, 24.0, 36.0, 48.0, 60.0, 60.0);
-    /** The line averaged over each empty bucket: its value at the bucket middle. */
-    private static final List<Object> LINE_AVERAGE = List.of(0.0, 18.0, 30.0, 42.0, 54.0, 60.0);
+    /**
+     * The line averaged over each bucket: an empty one at its middle. The first bucket holds the
+     * sample 0 at 0 s and averages the line up to 12 at 12 s: 6. The last holds 60 at 60 s and
+     * nothing follows, so 60 is held to its end.
+     */
+    private static final List<Object> LINE_AVERAGE = List.of(6.0, 18.0, 30.0, 42.0, 54.0, 60.0);
     private static final List<Object> HELD = List.of(0.0, 0.0, 0.0, 0.0, 0.0, 60.0);
 
     private void assertDrawn(List<Object> expected) throws Exception {
@@ -248,6 +252,44 @@ class AnalogFillTest {
         // end. The line at the start (11, 12, 24, ...) kinks at every sample.
         assertEquals(List.of(11.0, 24.0, 36.0, 48.0, 60.0, 71.0), column(AggregationMode.LastValue));
         assertEquals(List.of(11.0, 11.0, 24.0, 24.0, 36.0, 36.0, 48.0, 48.0, 60.0, 60.0, 71.0, 71.0), minMax());
+        // Average follows the same line, in the buckets with a sample too. The first bucket has no
+        // value before 11 s (as Factry's twa, it counts from the first sample): the line from 11
+        // to 12 over its last second, 11.5. The last has the line from 60 to 71 for 11 s and then
+        // 71 held, as nothing follows: (11 * 65.5 + 71) / 12. Before the fix: 11, 18, 30, 42, 54,
+        // 16, with 11 held up to 71 s.
+        assertClose(List.of(11.5, 18.0, 30.0, 42.0, 54.0, (11 * 65.5 + 71) / 12), column(AggregationMode.Average));
+    }
+
+    @Test
+    void theAverageOfABucketWithSamples_isTheLineThroughThem() throws Exception {
+        String u = factry.addMeasurement("default/out", "number", "Float8");
+        factry.add(u, T0, 0, "Good");
+        factry.add(u, T0 + 6_000, 12, "Good");
+        factry.add(u, T0 + 9_000, 6, "Good");
+        factry.add(u, T0 + 30_000, 27, "Good");
+        // First bucket, three samples: the line 0 to 12 for 6 s (mean 6), 12 to 6 for 3 s (9),
+        // then toward 27 at 30 s, 6 to 9 for 3 s (7.5): 85.5 / 12. The third bucket: the line from
+        // 21 at 24 s to 27 at 30 s, then 27 held, as nothing follows: (6 * 24 + 6 * 27) / 12.
+        // Before the fix the stepped average: 4.5 and 16.5.
+        assertClose(List.of(7.125, 15.0, 25.5, 27.0, 27.0, 27.0), column(AggregationMode.Average));
+    }
+
+    @Test
+    void theAverageOfABucketNextToBadTime_staysAsItWas() throws Exception {
+        String u = factry.addMeasurement("default/out", "number", "Float8");
+        factry.add(u, T0, 0, "Good");
+        factry.add(u, T0 + 30_000, 99, "Bad");
+        factry.add(u, T0 + 66_000, 66, "Good");
+        // No line runs into or out of a Bad sample: Factry's twa over the Good samples, which
+        // holds 0 through the Bad time, as before the line.
+        assertClose(List.of(0.0, 0.0, 0.0, 0.0, 0.0, 33.0), column(AggregationMode.Average));
+    }
+
+    private static void assertClose(List<Double> expected, List<Object> actual) {
+        assertEquals(expected.size(), actual.size(), actual::toString);
+        for (int i = 0; i < expected.size(); i++) {
+            assertEquals(expected.get(i), (Double) actual.get(i), 1e-9, actual::toString);
+        }
     }
 
     @Test
@@ -325,10 +367,11 @@ class AnalogFillTest {
         String u = factry.addMeasurement("default/out", "number", "Float8");
         factry.add(u, T0, 0, "Good");
         factry.add(u, T0 + 4 * HOUR, 400, "Good");
-        // A ramp from 0 to 400 over 4 h averages 150 in its second hour, not the 100 at its start.
-        assertEquals(List.of(0.0, 150.0, 250.0, 350.0), hourlyAverage(T0 + 4 * HOUR));
+        // A ramp from 0 to 400 over 4 h averages 150 in its second hour, not the 100 at its start,
+        // and 50 in its first, which holds the sample 0.
+        assertEquals(List.of(50.0, 150.0, 250.0, 350.0), hourlyAverage(T0 + 4 * HOUR));
         // A last bucket cut short by the range end averages the line up to that end.
-        assertEquals(List.of(0.0, 150.0, 250.0, 325.0), hourlyAverage(T0 + 3 * HOUR + HOUR / 2));
+        assertEquals(List.of(50.0, 150.0, 250.0, 325.0), hourlyAverage(T0 + 3 * HOUR + HOUR / 2));
     }
 
     @Test
@@ -493,9 +536,10 @@ class AnalogFillTest {
         factry.add(u, T0, 0, "Good");
         factry.add(u, T0 + 120_000, 120, "Good");
         // The last bucket is 60 s to 66 s: its LastValue is the line at 66 s, its Average at 63 s.
+        // The first bucket holds the sample 0 at 0 s: the line from 0 to 12 averages 6.
         assertEquals(List.of(0.0, 24.0, 36.0, 48.0, 60.0, 66.0),
                 lastValuesWith(FillMode.DERIVED, AggregationMode.LastValue, T0 + 66_000));
-        assertEquals(List.of(0.0, 18.0, 30.0, 42.0, 54.0, 63.0),
+        assertEquals(List.of(6.0, 18.0, 30.0, 42.0, 54.0, 63.0),
                 lastValuesWith(FillMode.DERIVED, AggregationMode.Average, T0 + 66_000));
     }
 
