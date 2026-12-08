@@ -56,8 +56,10 @@ dependencies {
         isTransitive = false
     }
     testImplementation("com.google.protobuf:protobuf-java:$protobufVersion")
-    // Ignition logs through logback (1.3.14 to 1.3.16 in lib/core/common); tests use the same so
-    // they can capture log output and change logger levels like an admin does.
+    // Ignition logs through logback (1.3.14 to 1.3.16 in lib/core/common). The client sets the level of
+    // Netty's frame logger through it; tests use the same so they can capture log output and change
+    // logger levels like an admin does.
+    compileOnly("ch.qos.logback:logback-classic:1.3.14")
     testImplementation("ch.qos.logback:logback-classic:1.3.14")
 }
 

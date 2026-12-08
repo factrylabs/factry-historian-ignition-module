@@ -137,7 +137,7 @@ The single point of contact with Factry. Wraps a gRPC `ManagedChannel` and expos
 
 **Key design points:**
 - **TLS modes**: plain text, TLS with bundled CA cert, TLS with insecure trust (skip verification), fallback to system trust store
-- **Token stays out of the log**: Netty's frame logger `io.grpc.netty.shaded.io.grpc.netty.NettyClientHandler` writes every header at DEBUG, the token included. The client gives it its own INFO level before every call, so DEBUG on `io.grpc`, root or any level between does not reach it, also after a logback reload. That is why the Logs page shows INFO on this logger. Never set that exact logger to DEBUG on a production gateway.
+- **Token stays out of the log**: Netty's frame logger `io.grpc.netty.shaded.io.grpc.netty.NettyClientHandler` writes every header at DEBUG, the token included. The client gives it its own INFO level before every call, so DEBUG on `io.grpc`, root or any level between does not reach it, also after a logback reload. That is why the Logs page shows INFO on this logger. Never set that exact logger to DEBUG on a production gateway. The logger is shared: every module that bundles grpc-netty-shaded logs its frames there, so their frame DEBUG is silenced too. The level also stays after this module is uninstalled, until logback reloads its configuration or the gateway restarts.
 - **Connection tracking**: `connected` flag set to `false` on `createPoints()` failure, checked by `StorageEngine.isEngineUnavailable()` so S&F can buffer without hitting the network
 - **Write deadline**: 3-second timeout on writes (configurable via `ModuleProperties`)
 - **Auth headers**: every call includes `collectoruuid` + `authorization: Bearer <token>` metadata
