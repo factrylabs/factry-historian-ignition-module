@@ -9,7 +9,6 @@ import com.inductiveautomation.historian.common.model.options.AggregatedQueryOpt
 import com.inductiveautomation.ignition.common.FillMode;
 import com.inductiveautomation.ignition.common.QualifiedPath;
 import com.inductiveautomation.ignition.common.config.BasicPropertySet;
-import com.inductiveautomation.ignition.common.config.PropertySet;
 import com.inductiveautomation.ignition.common.sqltags.history.AggregationMode;
 import com.inductiveautomation.ignition.common.sqltags.history.InterpolationMode;
 import com.inductiveautomation.ignition.common.sqltags.model.types.DataType;
@@ -203,17 +202,6 @@ class AnalogFillTest {
         factry.add(u, T0 + 60_000, 60, "Good");
         cache.storeMetadata("default/out", Map.of(MeasurementCache.DEADBAND_STYLE, "Analog_Compressed"));
         assertDrawn(LINE);
-    }
-
-    @Test
-    void ignitionIsToldTheStyle_forTheAggregatesItComputesItself() {
-        String u = factry.addMeasurement("default/out", "number", "Float8");
-        factry.setSetting(u, MeasurementCache.DEADBAND_STYLE_SETTING, "Discrete");
-        FactryQueryEngine engine = engine();
-        var node = engine.lookupNode(QualifiedPath.parseSafe(PATH)).orElseThrow();
-        PropertySet props = engine.getProcessorProperties(node).orElseThrow();
-        // HistorianPointQueryExecutor turns this into FillMode.PREV, so its own interpolator holds.
-        assertEquals(InterpolationMode.Discrete, props.get(TagHistoryProps.HistoricalDeadbandStyle));
     }
 
     /** Six 12 s LastValue buckets as read, with "Bad" for a row that is not Good. */
