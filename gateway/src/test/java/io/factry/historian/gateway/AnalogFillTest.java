@@ -9,6 +9,7 @@ import com.inductiveautomation.historian.common.model.options.AggregatedQueryOpt
 import com.inductiveautomation.ignition.common.FillMode;
 import com.inductiveautomation.ignition.common.QualifiedPath;
 import com.inductiveautomation.ignition.common.config.BasicPropertySet;
+import com.inductiveautomation.ignition.common.config.PropertySet;
 import com.inductiveautomation.ignition.common.sqltags.history.AggregationMode;
 import com.inductiveautomation.ignition.common.sqltags.history.InterpolationMode;
 import com.inductiveautomation.ignition.common.sqltags.model.types.DataType;
@@ -202,6 +203,38 @@ class AnalogFillTest {
         factry.add(u, T0 + 60_000, 60, "Good");
         cache.storeMetadata("default/out", Map.of(MeasurementCache.DEADBAND_STYLE, "Analog_Compressed"));
         assertDrawn(LINE);
+    }
+
+    /** The Deadband Style the engine tells Ignition for the tag, or null when it tells none. */
+    private InterpolationMode styleToldToIgnition() {
+        FactryQueryEngine engine = engine();
+        var node = engine.lookupNode(QualifiedPath.parseSafe(PATH)).orElseThrow();
+        return engine.getProcessorProperties(node)
+                .map((PropertySet p) -> p.get(TagHistoryProps.HistoricalDeadbandStyle)).orElse(null);
+    }
+
+    @Test
+    void ignitionIsToldTheStyle_forTheAggregatesItComputesItself() {
+        String u = factry.addMeasurement("default/out", "number", "Float8");
+        // HistorianPointQueryExecutor turns the style into a fill mode, so its own interpolator
+        // draws an analog tag on a line and holds a discrete one, as the module does.
+        assertEquals(InterpolationMode.Analog, styleToldToIgnition());
+        factry.setSetting(u, MeasurementCache.DEADBAND_STYLE_SETTING, "Discrete");
+        assertEquals(InterpolationMode.Discrete, styleToldToIgnition());
+    }
+
+    @Test
+    void anIntegerTagWithAuto_isToldDiscrete() {
+        minuteTag("number", "Int4");
+        cache.storeMetadata("default/out", Map.of(MeasurementCache.DEADBAND_STYLE, "Auto"));
+        assertEquals(InterpolationMode.Discrete, styleToldToIgnition());
+    }
+
+    @Test
+    void aTagNothingIsKnownAbout_isToldNoStyle() {
+        // Ignition then picks the fill from the data type alone, as before.
+        minuteTag("number", null);
+        assertNull(styleToldToIgnition());
     }
 
     /** Six 12 s LastValue buckets as read, with "Bad" for a row that is not Good. */

@@ -33,6 +33,7 @@ import com.inductiveautomation.ignition.common.config.PropertySet;
 import com.inductiveautomation.ignition.common.model.values.QualityCode;
 import com.inductiveautomation.ignition.common.sqltags.history.AggregationMode;
 import com.inductiveautomation.ignition.common.sqltags.model.types.DataType;
+import com.inductiveautomation.ignition.common.tags.config.properties.TagHistoryProps;
 import com.inductiveautomation.ignition.common.util.LoggerEx;
 import com.inductiveautomation.ignition.gateway.model.GatewayContext;
 
@@ -1482,6 +1483,21 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     private String deadbandStyle(String tagPath, Measurement m) {
         return measurementCache.tagProperty(tagPath, m, settings.getCollectorUUID(),
                 MeasurementCache.DEADBAND_STYLE, MeasurementCache.DEADBAND_STYLE_SETTING);
+    }
+
+    /**
+     * Tells Ignition each tag's Deadband Style, as Core's historian does, so the aggregates
+     * Ignition computes itself from raw points hold a discrete tag instead of interpolating it.
+     */
+    @Override
+    protected Optional<PropertySet> getProcessorProperties(HistoricalNode node) {
+        Optional<PropertySet> properties = super.getProcessorProperties(node);
+        if (node instanceof FactryRecord r && r.deadbandStyle().isPresent()) {
+            PropertySet set = properties.orElseGet(BasicPropertySet::new);
+            set.set(TagHistoryProps.HistoricalDeadbandStyle, r.deadbandStyle().get());
+            return Optional.of(set);
+        }
+        return properties;
     }
 
     /**
