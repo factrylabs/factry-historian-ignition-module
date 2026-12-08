@@ -72,7 +72,11 @@ XSRF=$(grep XSRF "$COOKIE_FILE" | awk '{print $NF}') || true
 echo "Logged in to Factry."
 
 # ── Get organization UUID ─────────────────────────────────────────
-# Factry 8.2 refuses most API calls without an x-organization-uuid header.
+# Every call after login sends an x-organization-uuid header. Factry Historian's
+# API spec marks it as required on /collectors, /collectors/{collectorUUID}/token
+# and /timeseries-databases, so with request validation on, a call without it is
+# refused. With validation off, Factry Historian falls back to the root
+# organization, which is the wrong one for any user who works in another one.
 echo "Looking up organization..."
 factry_api GET "/current-user/organizations"
 [ "$HTTP_CODE" = "200" ] || fail "Could not list organizations"
