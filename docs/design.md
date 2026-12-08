@@ -364,10 +364,10 @@ Extends `AbstractHistorian<FactryHistorianSettings>`. The orchestrator that ties
    - Create `TagHistoryStorageEngineBridge` (routes writes through S&F instead of direct)
 3. Start scheduled executor with recurring tasks:
    - Health update to Factry (every 30s): `Collecting`
-   - Measurement cache refresh (every 30s)
+   - Measurement cache refresh (every `measurement.cache.refresh.seconds`, 30 s by default)
    - Quarantine retry (every 30s)
 
-**`getStorageEngine()`** — returns S&F bridge if configured, otherwise the direct storage engine
+**`getStorageEngine()`** — returns the S&F bridge; the direct storage engine only if startup failed before the bridge was created
 
 **`getStatus()`** — cached gRPC health check (30s TTL)
 
