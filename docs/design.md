@@ -365,7 +365,7 @@ Extends `AbstractHistorian<FactryHistorianSettings>`. The orchestrator that ties
 3. Start scheduled executor with recurring tasks:
    - Health update to Factry (every 30s): `Collecting`
    - Measurement cache refresh (every `measurement.cache.refresh.seconds`, 30 s by default)
-   - Quarantine retry (every 30s)
+   - Quarantine retry (every 30s, S&F only)
 
 **`getStorageEngine()`** — returns the S&F bridge; the direct storage engine only if startup failed before the bridge was created
 
