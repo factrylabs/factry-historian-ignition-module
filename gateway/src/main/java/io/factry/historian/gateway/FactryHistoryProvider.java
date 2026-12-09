@@ -79,6 +79,17 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         this(context, historianName, new FactryHistorianSettings());
     }
 
+    /** What this collector tells Factry when it registers. */
+    static io.factry.historian.proto.RegisterCollectorSchema collectorRegistration() {
+        return io.factry.historian.proto.RegisterCollectorSchema.newBuilder()
+                .setCollectorType("ignition")
+                .setBuildVersion(FactryHistorianModule.MODULE_VERSION)
+                .setBuildOs(System.getProperty("os.name", "unknown"))
+                .setBuildArch(System.getProperty("os.arch", "unknown"))
+                .setMeasurementSettingsSchema(MeasurementSettingsSchema.build())
+                .build();
+    }
+
     @Override
     protected void onStartup() throws Exception {
         logger.info("Factry Historian - Starting Up");
@@ -87,13 +98,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
 
         // Register this collector with Factry so it shows as active
         try {
-            var schema = io.factry.historian.proto.RegisterCollectorSchema.newBuilder()
-                    .setCollectorType("ignition")
-                    .setBuildVersion(FactryHistorianModule.MODULE_VERSION)
-                    .setBuildOs(System.getProperty("os.name", "unknown"))
-                    .setBuildArch(System.getProperty("os.arch", "unknown"))
-                    .build();
-            var collector = grpcClient.registerCollector(schema);
+            var collector = grpcClient.registerCollector(collectorRegistration());
             logger.info("Collector registered with Factry: uuid={}, type={}, status={}",
                     collector.getUuid(), collector.getType(), collector.getStatus());
 
