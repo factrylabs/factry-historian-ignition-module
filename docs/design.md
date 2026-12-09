@@ -241,6 +241,8 @@ Implements `HistoricalNode` — the Ignition SDK's representation of a browsable
 - `"number"` → `DataType.Float8`
 - `"string"` → `DataType.String`
 
+It also carries the tag's Ignition data type and Deadband Style, when known, to pick how empty buckets are filled (`derivedFill`, see **Fill per Deadband Style** under `FactryQueryEngine.java`).
+
 ### `ModuleProperties.java`
 
 **Location:** `gateway/src/main/java/.../gateway/ModuleProperties.java`
@@ -274,7 +276,9 @@ Extends `AbstractStorageEngine`. Receives data points from Ignition's tag system
 
 **`isEngineUnavailable()`** — returns `true` when the gRPC connection is down. This is how S&F knows to buffer instead of attempting writes.
 
-**`doStoreMetadata()`** / **`doStoreSourceChange()`** — no-ops. Metadata is managed on the Factry platform, not pushed from Ignition.
+**`doStoreMetadata()`**: caches each tag's metadata in `MeasurementCache`; it asks Factry nothing by itself. Metadata without a Deadband Style counts as Auto: with Include Metadata on, Ignition can leave a style at its default out. When the module creates a measurement for the tag, its description, engineering units and limits (the `Config` attributes) and the settings `ignitionDataType` (the tag's Ignition data type) and `ignitionDeadbandStyle` (its History Deadband Style, stored as the concrete mode as the SQL historian does: Auto becomes Analog_Compressed for a Float and Discrete otherwise) come from this cache. The cache keeps the metadata after the create.
+
+**`doStoreSourceChange()`** — no-op.
 
 ### `FactryQueryEngine.java`
 
@@ -286,7 +290,7 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 1. Maps each `RawQueryKey` to stored tag path → measurement UUID (via `lookupUUID`)
 2. `lookupUUID` checks cache, then refreshes from Factry on miss
 3. Builds `QueryTimeseriesRequest` with measurement UUIDs and time range
-4. Iterates response `Series` → `SeriesPoint`, converts protobuf values to Java, creates `AtomicPoint` objects, feeds them to the `RawPointProcessor`
+4. Iterates response `Series` → `SeriesPoint`, converts protobuf values to Java, creates `AtomicPoint` objects, and feeds them to the `RawPointProcessor` in one time order across all pens. Ignition builds wide-format rows from that single stream; pen by pen gives rows out of order with values carried between pens. With `returnSize`, only the first `returnSize` points across all pens are handed over, as Ignition's own historians do
 
 **`doQueryAggregated(options, processor)`**:
 - Same pattern but adds aggregation function and interval to the request
@@ -306,15 +310,22 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 | StdDev | `stddev` |
 | MinMax | queries `min` and `max` separately, a pair per bucket |
 
-**Average** is time-weighted, as Ignition's own: each value counts until the next sample, also a value from before the range. Factry's `twa` is only right with fill `previous`. It refuses group by, so a tag filter keeps the samples with status exactly `Good`: Bad values stay out, but the last Good value is held through Bad time, and Good sub-statuses are left out. The range stops at now. Every bucket gets a point: the buckets before the first Good sample and after now get a Bad point without a value. Boolean and String tags keep `mean`, as `twa` refuses them. One request per pen.
+**Average** is time-weighted, as Ignition's own: each value counts until the next sample, also a value from before the range. Factry's `twa` is only right with fill `previous`. It refuses group by, so a tag filter keeps the samples with status exactly `Good`: Bad values stay out, but the last Good value is held through Bad time, and Good sub-statuses are left out. The range stops at now. Every bucket gets a point: the buckets before the first Good sample and after now get a Bad point without a value. Boolean and String tags keep `mean`, as `twa` refuses them. One request per pen. An analog tag's buckets without samples lie on the straight line between the samples around them (see **Fill per Deadband Style**).
 
 **Other aggregates (`BucketFill`)**: every aggregate except Count gives every bucket a point. Ignition fills a bucket without a point with a neighbouring value marked Good, so a Bad stretch, the time before the first sample and the empty buckets of a tag stored on change read a value that was never there (Good 7 at 10:00:05 and 8 at 10:00:45, LastValue in 10 s buckets, read `7, 8, 8, 8, 8, 8` instead of `7, 7, 7, 7, 8, 8`).
 - Good samples in the bucket: Factry's aggregate over those samples, grouped by status with only the Good series kept. Several Good statuses in one bucket (`Good`, `GoodLocalOverride`; only data from other collectors has them) give one point: the smallest minimum, the largest maximum, the summed sum, the latest LastValue. SimpleAverage, Range, Variance and StdDev cannot be combined from per-status values, so such a bucket is marked Uncertain.
-- No samples, and the status held from before is Good: the value held, as Ignition's own aggregates take the value at the block start. Range is 0 there; Sum, Variance and StdDev have no value (Bad).
+- No samples, and the status held from before is Good: the value held, as Ignition's own aggregates take the value at the block start. Range is 0 there; Sum, Variance and StdDev have no value (Bad). For an analog tag see **Fill per Deadband Style** below.
 - Otherwise (only Bad or Uncertain samples, a status held that is not Good, before the first sample, and from now on): a Bad point without a value, not NaN, which the Power Chart's strict JSON refuses.
 - Requests per pen: Factry's `last` per status says which statuses each bucket holds and the value held after it, plus the aggregate per status (two for MinMax, none for LastValue), so 2 or 3 instead of 1. The last sample before a bucket is read when the range starts with empty buckets, after a bucket holding several statuses when an empty bucket follows, and for LastValue in a bucket with several Good statuses: at most 10 such reads per pen. Past that such an empty bucket is Bad.
 
 - Time window → Go duration conversion (e.g., `TimeWindow(2h30m)` → `"2h30m0s"`)
+
+**Fill per Deadband Style**: Ignition's own historians fill a bucket without samples per the tag's History Deadband Style (`QueryUtils.ColumnMapping.getFillMode`): an analog tag on the straight line between its samples, a discrete one held. Holding every tag drew analog pens as a staircase that lags the SQL historian's line. Each pen gets one fill mode (`FactryQueryEngine.fillMode`, `FactryRecord.derivedFill`):
+- The query's own fill mode, unless it is `DERIVED` (which the charts and `queryTagHistory` send). Only `LINEAR` changes what the module returns.
+- String and Boolean tags hold. Else Discrete holds; Analog, `Analog_Deadband` and `Analog_Compressed` are linear; Auto or unknown is linear only for a Float type. A line is drawn only for a tag known to be analog.
+- The style and type come from the metadata Ignition sends this gateway, when the measurement is the one this collector writes the tag to, else from the measurement settings `ignitionDeadbandStyle` and `ignitionDataType`. `getProcessorProperties` tells Ignition the style too, for the aggregates it computes itself.
+- Linear gives each empty bucket one value for every function, on the line from the last sample before its run of empty buckets to the first sample after it: at the bucket end (or now, or the range end), stamped at the bucket start, as Ignition does for an empty analog block; Average takes the line at the middle of the part averaged. Sum, Range, Variance, StdDev and Count are never interpolated. Both samples must be Good; toward now nothing is extrapolated.
+- Requests per analog pen, on top of the above: with up to 4 runs of empty buckets two one-sample reads per run; with more, one raw read of the span (limit 10,000 per status), else one-sample reads for at most 10 runs, the rest hold; plus the first sample after a past range. Average also asks `last` per status, to know which buckets are empty. A failed read only costs the line (logged once at DEBUG).
 
 **`doBrowse(browseContext, publisher)`**:
 - Root level: publishes two category folders — "Measurements" and "Assets"
@@ -473,7 +484,7 @@ FactryStorageEngine.doStoreAtomic(points)
 - **History renaming** — not supported by the Factry platform. Renaming or moving a tag starts a new measurement. Ignition tells the module only that the old path was retired: store and forward drops the new path (`TagHistoryStorageEngineBridge.processSourceChanges`). Factry Historian has no call to rename a collector's measurement. The old history stays in the old measurement, under the old path, so it can still be charted next to the new one. Ignition's SQL Historian splits history the same way.
 - **Extended scripting** (e.g. `system.factry.queryEvents`) — deferred until customer demand exists
 
-**Store metadata is a no-op:** `FactryStorageEngine.doStoreMetadata()` accepts the call and returns success, but does not forward metadata to Factry. Metadata (engineering units, limits, etc.) is managed on the Factry platform directly, not pushed from Ignition.
+**Metadata only seeds new measurements:** `FactryStorageEngine.doStoreMetadata()` caches the tag metadata, and it is applied when the module creates a measurement (description, engineering units and limits, `ignitionDataType` and `ignitionDeadbandStyle` settings). Later changes to a tag's metadata in Ignition are not pushed to an existing measurement; edit those on the Factry platform.
 
 **Pagination:** The design document lists pagination as a provider requirement. In practice, there is no paginated use case — charts receive the full dataset and Jython scripts get a complete `DataSet` object. The gRPC proto does define `limit`/`offset` fields on `QueryTimeseriesRequest`, so pagination can be added if Factry ever imposes response size limits.
 
