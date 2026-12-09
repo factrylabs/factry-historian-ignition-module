@@ -63,17 +63,20 @@ dependencies {
     testImplementation("com.inductiveautomation.ignitionsdk:ignition-common:${rootProject.extra["sdk_version"]}")
     // Gateway API, to build or stub gateway objects in tests
     testImplementation("com.inductiveautomation.ignition:gateway-api:${rootProject.extra["sdk_version"]}")
-    testImplementation("com.inductiveautomation.historian:historian-gateway-api:1.3.3") {
+    testImplementation("com.inductiveautomation.historian:historian-gateway-api:1.3.6") {
         isTransitive = false
     }
-    testImplementation("com.inductiveautomation.historian:historian-common:1.3.3") {
+    testImplementation("com.inductiveautomation.historian:historian-common:1.3.6") {
         isTransitive = false
     }
-    testImplementation("com.inductiveautomation.historian:historian-gateway:1.3.3") {
+    // 1.3.6, as in Ignition 8.3.6: its legacy query path (queryTagHistory) differs from 1.3.3's.
+    testImplementation("com.inductiveautomation.historian:historian-gateway:1.3.6") {
         isTransitive = false
     }
     testImplementation("com.google.protobuf:protobuf-java:$protobufVersion")
-    testRuntimeOnly("org.slf4j:slf4j-simple:2.0.12")
+    // Ignition logs through logback (1.3.14 to 1.3.16 in lib/core/common); tests use the same so
+    // they can capture log output and change logger levels like an admin does.
+    testImplementation("ch.qos.logback:logback-classic:1.3.14")
 }
 
 // ---------------------------------------------------------------------------
