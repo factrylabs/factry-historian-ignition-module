@@ -367,17 +367,17 @@ Extends `AbstractHistorian<FactryHistorianSettings>`. The orchestrator that ties
 
 **Startup sequence (`onStartup()`)**:
 1. Refresh measurement cache from Factry
-2. If S&F engine configured:
+2. Store and forward (always on; `ensureStoreAndForwardEngine()` creates the engine if it is missing):
    - Create `TagHistoryDataSinkBridge` (wraps StorageEngine for S&F)
    - Register sink with S&F manager
    - Force-initialize sink via reflection (workaround for Ignition 8.3.x issue where late-registered sinks stay stuck in "Storage Only")
    - Create `TagHistoryStorageEngineBridge` (routes writes through S&F instead of direct)
-3. Start scheduled executor with 3 recurring tasks:
-   - Metrics logging (every 30s)
-   - Measurement cache refresh (every 30s)
+3. Start scheduled executor with recurring tasks:
+   - Health update to Factry (every 30s): `Collecting`
+   - Measurement cache refresh (every `measurement.cache.refresh.seconds`, 30 s by default)
    - Quarantine retry (every 30s, S&F only)
 
-**`getStorageEngine()`** — returns S&F bridge if configured, otherwise the direct storage engine
+**`getStorageEngine()`** — returns the S&F bridge; the direct storage engine only if startup failed before the bridge was created
 
 **`getStatus()`** — cached gRPC health check (30s TTL)
 
@@ -403,12 +403,7 @@ Thread-safe counters using `AtomicLong`. Tracks:
 | Raw query ops / rows / elapsed ms | Raw read performance |
 | Agg query ops / rows / elapsed ms | Aggregated read performance |
 
-`logSummary()` — writes a single-line summary every 30 seconds:
-```
-Metrics | store: 5 ops, 120 pts (4.0 pts/s), 450 ms total, 0 errors | raw query: ...
-```
-
-`recordStore()`, `recordRawQuery()`, `recordAggQuery()` — called by the engines after each operation.
+`recordStore()`, `recordRawQuery()` and `recordAggregatedQuery()` are called by the engines after each operation. Nothing reads the counters outside the tests: no code logs them and they are not in the gateway's metric registry. The Historians and Store and Forward pages already show most of what they count.
 
 ---
 
@@ -420,7 +415,7 @@ Metrics | store: 5 ops, 120 pts (4.0 pts/s), 450 ms total, 0 errors | raw query:
 |------|-------|
 | `TagPathUtilTest.java` | Path conversion: stored ↔ display, QualifiedPath parsing, folder handling, edge cases |
 | `FactryHistorianSettingsTest.java` | JWT parsing, token defaults, validation |
-| `HistorianMetricsTest.java` | Counter increments, summary formatting |
+| `HistorianMetricsTest.java` | Counter increments |
 
 Run with `./gradlew test`.
 
