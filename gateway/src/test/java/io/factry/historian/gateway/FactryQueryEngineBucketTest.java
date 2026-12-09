@@ -31,12 +31,18 @@ class FactryQueryEngineBucketTest {
     private static final Object BAD = "Bad";
 
     private final FakeFactryClient factry = new FakeFactryClient();
+    /** Whether the tag's Deadband Style is Discrete, as Ignition sends it in the metadata. */
+    private boolean discrete;
 
     private FactryQueryEngine engine(long now) {
         FactryHistorianSettings settings = new FactryHistorianSettings();
         settings.setDelimiter("/");
+        settings.setCollectorUUID("collector");
         MeasurementCache cache = new MeasurementCache();
         cache.refresh(factry);
+        if (discrete) {
+            cache.storeMetadata("default/out", java.util.Map.of(MeasurementCache.DEADBAND_STYLE, "Discrete"));
+        }
         FactryQueryEngine engine = new FactryQueryEngine(FakeFactryClient.gatewayContext(), "Factry", settings,
                 factry, cache, new HistorianMetrics());
         engine.now = () -> now;
@@ -90,17 +96,24 @@ class FactryQueryEngineBucketTest {
 
     @Test
     void aTagStoredOnChange_holdsItsValueThroughEmptyBuckets() throws Exception {
-        String u = factry.addMeasurement("default/out", "number");
+        String u = factry.addMeasurement("default/out", "number", "Float8");
         factry.add(u, T0 - 30_000, 5, "Good");
         factry.add(u, T0 + 5_000, 7, "Good");
         factry.add(u, T0 + 45_000, 8, "Good");
 
-        // Before the fix: 7, 8, 8, 8, 8, 8 (Ignition filled the empty buckets with the next value).
+        // A Discrete tag holds its value. Before the fix: 7, 8, 8, 8, 8, 8 (Ignition filled the
+        // empty buckets with the next value).
+        discrete = true;
         for (AggregationMode mode : List.of(AggregationMode.LastValue, AggregationMode.Minimum,
                 AggregationMode.Maximum, AggregationMode.SimpleAverage)) {
             assertColumn(read(mode), 7.0, 7.0, 7.0, 7.0, 8.0, 8.0);
         }
         assertColumn(read(AggregationMode.LastValue, FillMode.DERIVED, T0 + 3_600_000), 7.0, 7.0, 7.0, 7.0, 8.0, 8.0);
+        // An analog one (a Float8 tag with Auto) is drawn on the line from 7 at 5 s to 8 at 45 s,
+        // at each empty bucket's end, as Ignition's own historians do. The last bucket holds:
+        // nothing follows the range.
+        discrete = false;
+        assertColumn(read(AggregationMode.LastValue, FillMode.DERIVED, T0 + 3_600_000), 7.0, 7.375, 7.625, 7.875, 8.0, 8.0);
     }
 
     @Test
@@ -150,6 +163,23 @@ class FactryQueryEngineBucketTest {
         factry.add(u, T0 + 45_000, "stop", "Good");
 
         assertColumn(read(AggregationMode.LastValue), "run", "run", "run", "run", "stop", "stop");
+    }
+
+    @Test
+    void aStringTag_hasOnlyLastValueAndCount() throws Exception {
+        // Factry 8.2.3 refuses every other aggregate on a string measurement (checked live).
+        String u = factry.addMeasurement("default/out", "string");
+        factry.add(u, T0 + 5_000, "run", "Good");
+
+        for (AggregationMode mode : List.of(AggregationMode.Average, AggregationMode.SimpleAverage,
+                AggregationMode.Sum, AggregationMode.Minimum, AggregationMode.MinMax, AggregationMode.Range)) {
+            WideHistoryQuery.Dataset ds = read(mode);
+            for (int r = 0; r < ds.rows.size(); r++) {
+                assertTrue(ds.qualities.get(r)[1].is(QualityCode.Bad_Unsupported), () -> mode + "\n" + ds);
+                assertNull(ds.rows.get(r)[1], () -> mode + "\n" + ds);
+            }
+        }
+        assertColumn(read(AggregationMode.LastValue), "run", "run", "run", "run", "run", "run");
     }
 
     @Test

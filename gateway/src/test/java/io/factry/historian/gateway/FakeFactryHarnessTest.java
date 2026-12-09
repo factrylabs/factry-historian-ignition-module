@@ -46,7 +46,7 @@ class FakeFactryHarnessTest {
         assertTrue(ds.qualities.get(0)[1].isGood(), ds::toString);
         assertEquals(t("08:00:20"), ds.time(1));
         assertTrue(ds.qualities.get(1)[1].isBad(), ds::toString);
-        assertEquals(1, factry.rawQueries().size());
+        assertEquals(1, factry.queries.stream().filter(q -> !q.hasAggregation()).count());
     }
 
     @Test
