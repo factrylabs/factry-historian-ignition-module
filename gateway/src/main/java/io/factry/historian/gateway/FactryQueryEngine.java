@@ -802,10 +802,16 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                 }
             }
             for (String function : functions) {
-                // LastValue takes its value from the buckets below.
-                good.add("last".equals(function) ? Map.of()
-                        : goodAggregate(function, grpcClient.queryTimeseries(withRange(
-                                perStatusRequest(uuid, function, period), startMs, endMs).build())));
+                if ("last".equals(function)) {
+                    good.add(Map.of()); // LastValue takes its value from the buckets below.
+                    continue;
+                }
+                if ("variance".equals(function) || "stddev".equals(function)) {
+                    good.add(populationSpread(uuid, function, period, startMs, endMs));
+                    continue;
+                }
+                good.add(goodAggregate(function, grpcClient.queryTimeseries(withRange(
+                        perStatusRequest(uuid, function, period), startMs, endMs).build())));
             }
         }
 
@@ -870,6 +876,55 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             case "mean" -> held instanceof Boolean b ? (b ? 1.0 : 0.0) : held;
             default -> held;
         };
+    }
+
+    /**
+     * Ignition's Variance or StdDev per bucket, over the Good samples. Ignition divides by the
+     * number of samples (population variance, VarianceAggregate); Factry's stddev divides by one
+     * less (sample standard deviation) and has no value for a single sample, and Factry has no
+     * variance at all (it refuses "variance", checked live on 8.2.3). So the Good samples are
+     * counted too and the stddev scaled: variance = s^2 (n - 1) / n, stddev = s sqrt((n - 1) / n),
+     * and 0 for one sample, as Ignition gives. A bucket with several Good statuses gets the value
+     * of one status, from that status's own count (the bucket is Uncertain, see BucketFill).
+     */
+    private Map<Long, Object> populationSpread(String uuid, String function, String period, long startMs, long endMs) {
+        Map<Long, Map<String, Object>> stddev = perGoodStatus(grpcClient.queryTimeseries(withRange(
+                perStatusRequest(uuid, "stddev", period), startMs, endMs).build()));
+        Map<Long, Map<String, Object>> counts = perGoodStatus(grpcClient.queryTimeseries(withRange(
+                perStatusRequest(uuid, "count", period), startMs, endMs).build()));
+        Map<Long, Object> out = new HashMap<>();
+        counts.forEach((ts, byStatus) -> {
+            Map.Entry<String, Object> first = byStatus.entrySet().iterator().next();
+            double n = ((Number) first.getValue()).doubleValue();
+            Object s = stddev.getOrDefault(ts, Map.of()).get(first.getKey());
+            Double value = n == 1 ? Double.valueOf(0.0)
+                    : s instanceof Number sd ? Double.valueOf("variance".equals(function)
+                            ? sd.doubleValue() * sd.doubleValue() * (n - 1) / n
+                            : sd.doubleValue() * Math.sqrt((n - 1) / n))
+                    : null;
+            if (value != null) {
+                out.put(ts, value);
+            }
+        });
+        return out;
+    }
+
+    /** Per bucket, the value of each Good status series, in reply order. */
+    private static Map<Long, Map<String, Object>> perGoodStatus(QueryTimeseriesResponse reply) {
+        Map<Long, Map<String, Object>> out = new HashMap<>();
+        for (Series series : reply.getSeriesList()) {
+            String status = seriesStatus(series);
+            if (!isGoodStatus(status)) {
+                continue;
+            }
+            for (SeriesPoint pt : series.getDataPointsList()) {
+                Object value = protoValueToJava(pt.getValue());
+                if (value != null) {
+                    out.computeIfAbsent(pt.getTimestamp(), k -> new LinkedHashMap<>()).put(status, value);
+                }
+            }
+        }
+        return out;
     }
 
     /**
