@@ -7,6 +7,9 @@ import com.google.protobuf.util.Timestamps;
 import com.inductiveautomation.ignition.gateway.model.GatewayContext;
 import io.factry.historian.proto.Assets;
 import io.factry.historian.proto.Collectors;
+import io.factry.historian.proto.CreateMeasurement;
+import io.factry.historian.proto.CreateMeasurementsReply;
+import io.factry.historian.proto.CreateMeasurementsRequest;
 import io.factry.historian.proto.GetMeasurementsByFilterRequest;
 import io.factry.historian.proto.Measurement;
 import io.factry.historian.proto.Measurements;
@@ -47,6 +50,12 @@ class FakeFactryClient extends FactryGrpcClient {
     /** Answers larger than this fail like a gRPC message over the client's limit. */
     int maxAnswerBytes = Integer.MAX_VALUE;
 
+    /** Requests that match {@link #failWhen} fail with this status, when set. */
+    Status failWith = null;
+    java.util.function.Predicate<QueryTimeseriesRequest> failWhen = q -> true;
+    /** When set, listing measurements fails with this status. */
+    Status listFailure = null;
+
     FakeFactryClient() {
         super("localhost", 1, "collector", "token", false, false, null);
     }
@@ -56,8 +65,31 @@ class FakeFactryClient extends FactryGrpcClient {
         return addMeasurement(Measurement.newBuilder().setName(name).setDatatype(datatype));
     }
 
+    /** Adds a measurement whose ignitionDataType setting is {@code ignitionDataType} (e.g. "Float8"). */
+    String addMeasurement(String name, String datatype, String ignitionDataType) {
+        return addMeasurement(Measurement.newBuilder().setName(name).setDatatype(datatype)
+                .setSettings(Struct.newBuilder().putFields(MeasurementCache.IGNITION_DATA_TYPE_SETTING,
+                        Value.newBuilder().setStringValue(ignitionDataType).build())));
+    }
+
+    /** Sets a string setting of a measurement, keeping its other settings. */
+    void setSetting(String uuid, String name, String value) {
+        Measurement m = measurements.get(uuid);
+        measurements.put(uuid, m.toBuilder().setSettings(m.getSettings().toBuilder()
+                .putFields(name, Value.newBuilder().setStringValue(value).build())).build());
+    }
+
+    /** Adds a measurement of another collector, without settings. */
+    String addMeasurementOf(String collector, String name, String datatype) {
+        String uuid = addMeasurement(name, datatype);
+        measurements.put(uuid, measurements.get(uuid).toBuilder().setCollectorUUID(collector).build());
+        return uuid;
+    }
+
+    private int added;
+
     private String addMeasurement(Measurement.Builder m) {
-        String uuid = "uuid-" + (measurements.size() + 1);
+        String uuid = "uuid-" + (++added);
         measurements.put(uuid, m.setUuid(uuid).setStatus("Active").setCollectorUUID("collector").build());
         points.put(uuid, new ArrayList<>());
         return uuid;
@@ -82,8 +114,30 @@ class FakeFactryClient extends FactryGrpcClient {
 
     @Override
     public Measurements getMeasurementsByFilter(GetMeasurementsByFilterRequest request) {
+        if (listFailure != null) {
+            throw listFailure.asRuntimeException();
+        }
         return Measurements.newBuilder().addAllMeasurements(measurements.values())
                 .setTotal(measurements.size()).build();
+    }
+
+    /** Every CreateMeasurements request, in order. */
+    final List<CreateMeasurementsRequest> creates = new ArrayList<>();
+
+    /** Creates the measurements as Active ones of this collector, as Factry does. */
+    @Override
+    public CreateMeasurementsReply createMeasurements(CreateMeasurementsRequest request) {
+        creates.add(request);
+        for (CreateMeasurement c : request.getMeasurementsList()) {
+            addMeasurement(Measurement.newBuilder().setName(c.getName()).setDatatype(c.getDataType())
+                    .setSettings(c.getSettings()));
+        }
+        return CreateMeasurementsReply.getDefaultInstance();
+    }
+
+    /** Deletes a measurement, as an operator in Factry can. */
+    void delete(String uuid) {
+        measurements.remove(uuid);
     }
 
     @Override
@@ -99,6 +153,9 @@ class FakeFactryClient extends FactryGrpcClient {
     @Override
     public QueryTimeseriesResponse queryTimeseries(QueryTimeseriesRequest request) {
         queries.add(request);
+        if (failWith != null && failWhen.test(request)) {
+            throw failWith.asRuntimeException();
+        }
         long start = Timestamps.toMillis(request.getStart());
         long end = request.hasEnd() ? Timestamps.toMillis(request.getEnd()) : Long.MAX_VALUE;
         boolean byStatus = request.getGroupByList().contains("status");
