@@ -54,6 +54,12 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class FactryGrpcClient {
     private static final Logger logger = LoggerFactory.getLogger(FactryGrpcClient.class);
+    /**
+     * Largest answer the client accepts. grpc-java defaults to 4 MiB, which a day of 1-second data
+     * for a few pens already passes. Factry Historian sends up to its GRPC_MAX_MESSAGE_SIZE, 64 MiB
+     * by default, so accept the same.
+     */
+    static final int MAX_INBOUND_MESSAGE_BYTES = 64 * 1024 * 1024;
     private static final Metadata.Key<String> COLLECTOR_UUID_KEY =
             Metadata.Key.of("collectoruuid", Metadata.ASCII_STRING_MARSHALLER);
     private static final Metadata.Key<String> AUTHORIZATION_KEY =
@@ -262,6 +268,7 @@ public class FactryGrpcClient {
                 }
                 this.channel = NettyChannelBuilder.forAddress(host, port)
                         .sslContext(sslBuilder.build())
+                        .maxInboundMessageSize(MAX_INBOUND_MESSAGE_BYTES)
                         .build();
             } catch (SSLException e) {
                 throw new RuntimeException("Failed to create TLS-enabled gRPC channel", e);
@@ -269,6 +276,7 @@ public class FactryGrpcClient {
         } else {
             this.channel = NettyChannelBuilder.forAddress(host, port)
                     .usePlaintext()
+                    .maxInboundMessageSize(MAX_INBOUND_MESSAGE_BYTES)
                     .build();
         }
 
