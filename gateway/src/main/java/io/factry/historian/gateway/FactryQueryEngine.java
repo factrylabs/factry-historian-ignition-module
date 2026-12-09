@@ -617,10 +617,44 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         return ps;
     }
 
+    /**
+     * Count of Good samples, with a point for every bucket: Ignition would copy a neighbour's
+     * count into a bucket without one. A bucket without Good samples counts 0, as Ignition's own
+     * Count does; buckets from now on are Bad, as for the other aggregates.
+     */
+    private int queryCount(
+            String uuid, QualifiedPath source, AggregatedQueryKey key, String period,
+            AggregatedQueryOptions options, AggregatedPointProcessor processor) {
+        long periodMs = periodMillis(period);
+        long startMs = options.getTimeRange().get().startTime().toEpochMilli();
+        long rangeEndMs = options.getTimeRange().get().endTime().toEpochMilli();
+        long nowMs = now.getAsLong();
+        long endMs = Math.min(rangeEndMs, nowMs);
+        Map<Long, Object> counts = endMs > startMs
+                ? goodAggregate("count", grpcClient.queryTimeseries(withRange(
+                        perStatusRequest(uuid, "count", period), startMs, endMs).build()))
+                : Map.of();
+        int count = 0;
+        for (long b = startMs; b < rangeEndMs; b += periodMs) {
+            Object value = b < nowMs ? counts.getOrDefault(b, 0.0) : null;
+            processor.onPointAvailable(key,
+                    AggregatedDataPoint.<Object, AggregationType>builder(source, key.aggregationType())
+                            .value(value)
+                            .quality(value == null ? QualityCode.Bad : QualityCode.Good)
+                            .timestamp(Instant.ofEpochMilli(b))
+                            .build());
+            count++;
+        }
+        return count;
+    }
+
     private int querySingleAggregate(
             String uuid, QualifiedPath source, AggregatedQueryKey key,
             String factryFunction, String period,
             AggregatedQueryOptions options, AggregatedPointProcessor processor) {
+        if ("count".equals(factryFunction) && options.getTimeRange().isPresent()) {
+            return queryCount(uuid, source, key, period, options, processor);
+        }
 
         QueryTimeseriesRequest.Builder reqBuilder = aggregateRequest(uuid, factryFunction, period);
 
