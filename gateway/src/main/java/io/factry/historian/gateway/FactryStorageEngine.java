@@ -404,6 +404,12 @@ public class FactryStorageEngine extends AbstractStorageEngine {
                         properties.put(pv.getProperty().getName(), val.toString());
                     }
                 }
+                // With Include Metadata on, Ignition sends what it finds iterating the tag's config
+                // (AtomicHistoryActor.calculateMetadataToStore), which can leave a style at its
+                // default, Auto, out.
+                if (!properties.isEmpty() && !properties.containsKey(MeasurementCache.DEADBAND_STYLE)) {
+                    properties.put(MeasurementCache.DEADBAND_STYLE, "Auto");
+                }
                 if (!properties.isEmpty()) {
                     measurementCache.storeMetadata(tagPath, properties);
                 }
