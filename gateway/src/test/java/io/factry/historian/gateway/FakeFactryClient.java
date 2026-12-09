@@ -296,4 +296,45 @@ class FakeFactryClient extends FactryGrpcClient {
                 new Class<?>[]{GatewayContext.class},
                 (proxy, method, args) -> method.getName().equals("getMetricRegistry") ? registry : null);
     }
+
+    // Calls the fake does not fake. Without these, such a call would go to localhost:1 and fail
+    // as UNAVAILABLE, so a test could end up on the connection-error path without anyone noticing.
+    // createMeasurements is not here yet: open PRs give the fake their own version of it.
+
+    @Override
+    public io.factry.historian.proto.CreatePointsReply createPoints(io.factry.historian.proto.Points points) {
+        throw new UnsupportedOperationException("createPoints");
+    }
+
+    @Override
+    public Measurements getMeasurements(io.factry.historian.proto.MeasurementRequest request) {
+        throw new UnsupportedOperationException("getMeasurements");
+    }
+
+    @Override
+    public io.factry.historian.proto.AssetProperties getAssetProperties(
+            io.factry.historian.proto.GetAssetPropertiesRequest request) {
+        throw new UnsupportedOperationException("getAssetProperties");
+    }
+
+    @Override
+    public io.factry.historian.proto.Collector registerCollector(
+            io.factry.historian.proto.RegisterCollectorSchema schema) {
+        throw new UnsupportedOperationException("registerCollector");
+    }
+
+    @Override
+    public io.factry.historian.proto.HealthUpdateReply updateHealth(io.factry.historian.proto.HealthUpdates updates) {
+        throw new UnsupportedOperationException("updateHealth");
+    }
+
+    @Override
+    public void updateCollectorState(Struct state) {
+        throw new UnsupportedOperationException("updateCollectorState");
+    }
+
+    @Override
+    public boolean testConnection() {
+        throw new UnsupportedOperationException("testConnection");
+    }
 }
