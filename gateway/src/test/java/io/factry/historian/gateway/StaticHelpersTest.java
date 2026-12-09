@@ -221,17 +221,28 @@ class StaticHelpersTest {
     class AggregateRequest {
 
         @Test
-        void timeWeightedAverage_holdsThePreviousValue_ofGoodSamples() {
+        void timeWeightedAverage_holdsThePreviousValue_withoutStatusFilter() {
             // Checked against Factry 8.2.3: twa is only right with fill "previous" (a tag at 100
             // for 1 minute of the hour gives 1.666667; fill "none" gives 100), and refuses group by.
+            // A tag filter status=Good holds the last Good value through an outage and misses Good
+            // sub-statuses (exact match), so there is none: Bad time is masked from a status
+            // aggregate instead (GoodTimeAverage).
             QueryTimeseriesRequest req = FactryQueryEngine.aggregateRequest("u1", "twa", "10m").build();
 
             assertEquals("twa", req.getAggregation().getName());
             assertEquals("10m", req.getAggregation().getPeriod());
             assertEquals("previous", req.getAggregation().getFillType());
             assertEquals(0, req.getGroupByCount());
-            assertEquals("Good", req.getTags().getFieldsOrThrow("status").getStringValue());
+            assertFalse(req.hasTags());
             assertEquals(List.of("u1"), req.getMeasurementUUIDsList());
+        }
+
+        @Test
+        void theFallbackTwa_keepsTheGoodSamples() {
+            QueryTimeseriesRequest req = FactryQueryEngine.goodOnlyTwaRequest("u1", "10m").build();
+
+            assertEquals("previous", req.getAggregation().getFillType());
+            assertEquals("Good", req.getTags().getFieldsOrThrow("status").getStringValue());
         }
 
         @Test
