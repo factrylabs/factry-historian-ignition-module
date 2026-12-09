@@ -23,6 +23,7 @@ import com.inductiveautomation.historian.gateway.api.query.processor.DefaultProc
 import com.inductiveautomation.historian.gateway.api.query.processor.MetadataPointProcessor;
 import com.inductiveautomation.historian.gateway.api.query.processor.ProcessingContext;
 import com.inductiveautomation.historian.gateway.api.query.processor.RawPointProcessor;
+import com.inductiveautomation.ignition.common.FillMode;
 import com.inductiveautomation.ignition.common.QualifiedPath;
 import com.inductiveautomation.ignition.common.StringPath;
 import com.inductiveautomation.ignition.common.browsing.BrowseFilter;
@@ -32,6 +33,7 @@ import com.inductiveautomation.ignition.common.config.PropertySet;
 import com.inductiveautomation.ignition.common.model.values.QualityCode;
 import com.inductiveautomation.ignition.common.sqltags.history.AggregationMode;
 import com.inductiveautomation.ignition.common.sqltags.model.types.DataType;
+import com.inductiveautomation.ignition.common.tags.config.properties.TagHistoryProps;
 import com.inductiveautomation.ignition.common.util.LoggerEx;
 import com.inductiveautomation.ignition.gateway.model.GatewayContext;
 
@@ -45,6 +47,8 @@ import io.factry.historian.proto.Series;
 import io.factry.historian.proto.SeriesPoint;
 
 import com.google.protobuf.util.Timestamps;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -83,6 +87,18 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     private final HistorianMetrics metrics;
     /** The current time; tests replace it. */
     LongSupplier now = System::currentTimeMillis;
+
+    /**
+     * Most raw points one query reads over all pens; a range that holds more fails the read. Paging
+     * lifts the gRPC message limit, so without this a long range over many pens could fill the heap.
+     */
+    long maxRawPoints = ModuleProperties.getRawQueryMaxPoints();
+
+    /**
+     * Points per series per raw-query page. About 20 bytes per numeric point on the wire, so a page
+     * of 10 pens stays near 4 MB, well under the 64 MiB message limit.
+     */
+    static final int RAW_QUERY_PAGE_SIZE = 10_000;
 
     public FactryQueryEngine(
         GatewayContext context,
@@ -366,7 +382,6 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             // every point comes back in a single series and reads back as Good, losing bad/
             // uncertain quality.
             QueryTimeseriesRequest.Builder reqBuilder = QueryTimeseriesRequest.newBuilder()
-                    .addAllMeasurementUUIDs(measurementUUIDs)
                     .addGroupBy("status");
 
             options.getTimeRange().ifPresent(tr -> {
@@ -374,42 +389,158 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                 reqBuilder.setEnd(Timestamps.fromMillis(tr.endTime().toEpochMilli()));
             });
 
-            QueryTimeseriesResponse reply = grpcClient.queryTimeseries(reqBuilder.build());
+            // Ignition can cap a raw read at returnSize points. Like Ignition's own historians, it
+            // counts points across all pens and keeps the first ones in time.
+            Integer returnSize = options.getReturnSize().filter(n -> n > 0).orElse(null);
 
-            // A measurement now spans multiple status-series. Collect all of a measurement's points
-            // (each carrying its series' quality), then merge-sort by timestamp before emitting —
-            // Ignition expects time-ordered points per key.
-            record RawPt(long ts, Object value, QualityCode quality) {}
+            // A measurement spans several status series. Each point carries its key and its
+            // series' quality, so the points of all pens can be put in one time order.
+            record RawPt(RawQueryKey key, long ts, Object value, QualityCode quality) {}
             Map<String, List<RawPt>> pointsByUuid = new LinkedHashMap<>();
-            for (Series series : reply.getSeriesList()) {
-                String uuid = series.hasMeasurementUUID() ? series.getMeasurementUUID() : "";
-                if (!uuidToKeyMap.containsKey(uuid)) {
-                    continue;
+
+            // Read in pages: one answer for a long range does not fit in a gRPC message. Factry
+            // applies limit and offset to each series (measurement and status) on its own, in time
+            // order, so the same offset moves every series forward together. A series that returns
+            // fewer points than the limit is done; only measurements with a full series go on.
+            int pageSize = RAW_QUERY_PAGE_SIZE;
+            List<String> pending = measurementUUIDs;
+            long offset = 0;
+            // Points held: all that were read, or with returnSize only those that can still be
+            // among the first returnSize. The cap is checked against this.
+            long collected = 0;
+            // Last timestamp read per series (measurement and status), to see that a page moved on.
+            Map<String, Long> lastTsBySeries = new HashMap<>();
+            while (!pending.isEmpty()) {
+                // No series can add more than returnSize points to the first returnSize, so never
+                // fetch more per series.
+                long limit = returnSize != null ? Math.min(pageSize, returnSize - offset) : pageSize;
+                if (limit <= 0) {
+                    break;
                 }
-                QualityCode quality = statusToQuality(seriesStatus(series));
-                List<RawPt> pts = pointsByUuid.computeIfAbsent(uuid, k -> new ArrayList<>());
-                for (SeriesPoint pt : series.getDataPointsList()) {
-                    pts.add(new RawPt(pt.getTimestamp(), protoValueToJava(pt.getValue()), quality));
+                // Ask each pen still paging for its share of what is left under maxRawPoints, plus
+                // one. If every series comes back full, the range holds more than the cap and the
+                // read fails below; if not, the pens that came back short are done.
+                long room = Math.max(0, maxRawPoints - collected);
+                limit = Math.min(limit, room / pending.size() + 1);
+                QueryTimeseriesResponse reply;
+                try {
+                    reply = grpcClient.queryTimeseries(reqBuilder
+                            .clearMeasurementUUIDs()
+                            .addAllMeasurementUUIDs(pending)
+                            .setLimit(limit)
+                            .setOffset(offset)
+                            .build());
+                } catch (StatusRuntimeException e) {
+                    // Large values (long strings) can still push one page over the message limit.
+                    // Retry the same offset with smaller pages before giving up.
+                    if (e.getStatus().getCode() == Status.Code.RESOURCE_EXHAUSTED && pageSize > 1) {
+                        pageSize /= 2;
+                        logger.debug("Raw query page too large, retrying with page size " + pageSize);
+                        continue;
+                    }
+                    throw e;
                 }
+
+                // Each page should start where the previous one ended. A Factry that ignores offset
+                // answers the first page again, and paging on would loop and duplicate points.
+                // Equal timestamps are allowed: series merged under one status can share one. A
+                // Factry that repeats a page of equal timestamps slips past this, but the
+                // maxRawPoints cap still fails the read.
+                String stuck = null;
+                for (Series series : reply.getSeriesList()) {
+                    Long lastTs = series.getDataPointsCount() > 0
+                            ? lastTsBySeries.get(series.getMeasurementUUID() + "|" + seriesStatus(series))
+                            : null;
+                    if (lastTs != null && series.getDataPoints(0).getTimestamp() < lastTs) {
+                        stuck = series.getMeasurementUUID();
+                        break;
+                    }
+                }
+                if (stuck != null) {
+                    throw new IllegalStateException("Factry answered offset " + offset
+                            + " for measurement " + stuck + " with points from before the previous page, so it"
+                            + " cannot be read in pages. Use a shorter time range or an aggregated query");
+                }
+
+                Set<String> more = new LinkedHashSet<>();
+                // Per pen with a full series: the earliest point it would read next.
+                Map<String, Long> nextFrom = new HashMap<>();
+                for (Series series : reply.getSeriesList()) {
+                    String uuid = series.hasMeasurementUUID() ? series.getMeasurementUUID() : "";
+                    if (!uuidToKeyMap.containsKey(uuid)) {
+                        continue;
+                    }
+                    if (series.getDataPointsCount() >= limit) {
+                        more.add(uuid);
+                        nextFrom.merge(uuid,
+                                series.getDataPoints(series.getDataPointsCount() - 1).getTimestamp(), Math::min);
+                    }
+                    QualityCode quality = statusToQuality(seriesStatus(series));
+                    RawQueryKey key = uuidToKeyMap.get(uuid);
+                    List<RawPt> pts = pointsByUuid.computeIfAbsent(uuid, k -> new ArrayList<>());
+                    for (SeriesPoint pt : series.getDataPointsList()) {
+                        pts.add(new RawPt(key, pt.getTimestamp(), protoValueToJava(pt.getValue()), quality));
+                    }
+                    collected += series.getDataPointsCount();
+                    if (series.getDataPointsCount() > 0) {
+                        lastTsBySeries.put(uuid + "|" + seriesStatus(series),
+                                series.getDataPoints(series.getDataPointsCount() - 1).getTimestamp());
+                    }
+                }
+                // With returnSize, only the first returnSize points over all pens are returned, so
+                // drop the rest now and stop paging pens whose next points all come after them.
+                // Otherwise every pen would hold up to returnSize points and many pens would hit
+                // the cap although few points are wanted.
+                if (returnSize != null && collected > returnSize) {
+                    long[] times = pointsByUuid.values().stream().flatMap(List::stream)
+                            .mapToLong(RawPt::ts).sorted().toArray();
+                    long last = times[returnSize - 1];
+                    collected = 0;
+                    for (List<RawPt> pts : pointsByUuid.values()) {
+                        pts.removeIf(p -> p.ts() > last);
+                        collected += pts.size();
+                    }
+                    more.removeIf(uuid -> nextFrom.get(uuid) > last);
+                }
+                // Returning only part of the range would be worse than failing: Ignition repeats a
+                // pen's last value, with Good quality, into every row after its data stops, so a
+                // cut-short pen looks like a flat line. Fail like Ignition's own HistoryWriter does
+                // at its row limit.
+                if (collected > maxRawPoints) {
+                    throw new IllegalStateException("the range holds more than "
+                            + maxRawPoints + " points (query.raw.max.points). Use a shorter time range"
+                            + " or an aggregated query");
+                }
+                pending = new ArrayList<>(more);
+                offset += limit;
+            }
+
+            // Ignition's raw reader builds wide rows from one stream: each point closes the rows up
+            // to its timestamp, so every pen must be handed over in one time order. Pen by pen,
+            // the second pen's points go back in time and the dataset gets rows out of order, with
+            // the first pen's last value carried into them.
+            List<RawPt> merged = new ArrayList<>((int) collected);
+            // Each point carries its key, so merging adds no wrapper object per point, and each pen's
+            // list is dropped once copied. A large read is held about once in the module.
+            for (var it = pointsByUuid.values().iterator(); it.hasNext(); ) {
+                merged.addAll(it.next());
+                it.remove();
+            }
+            merged.sort(Comparator.comparingLong(RawPt::ts));
+            if (returnSize != null && merged.size() > returnSize) {
+                merged = merged.subList(0, returnSize);
             }
 
             int totalPoints = 0;
-            for (Map.Entry<String, List<RawPt>> entry : pointsByUuid.entrySet()) {
-                RawQueryKey key = uuidToKeyMap.get(entry.getKey());
-                QualifiedPath path = key.source();
-                List<RawPt> pts = entry.getValue();
-                pts.sort(Comparator.comparingLong(RawPt::ts));
+            for (RawPt p : merged) {
+                AtomicPoint<?> atomicPoint = DataPointFactory.createAtomicPoint(
+                        p.value(), p.quality(), Instant.ofEpochMilli(p.ts()), p.key().source());
 
-                for (RawPt p : pts) {
-                    AtomicPoint<?> atomicPoint = DataPointFactory.createAtomicPoint(
-                            p.value(), p.quality(), Instant.ofEpochMilli(p.ts()), path);
-
-                    if (!processor.onPointAvailable(key, atomicPoint)) {
-                        processor.onComplete();
-                        return Optional.of(totalPoints);
-                    }
-                    totalPoints++;
+                if (!processor.onPointAvailable(p.key(), atomicPoint)) {
+                    processor.onComplete();
+                    return Optional.of(totalPoints);
                 }
+                totalPoints++;
             }
 
             processor.onComplete();
@@ -420,8 +551,42 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         } catch (Exception e) {
             logger.error("Error querying raw data", e);
             processor.onError(e);
-            return Optional.empty();
+            throw readFailed(e);
         }
+    }
+
+    /**
+     * The exception a failed read leaves the query engine with. Ignition's history reader
+     * (HistorianPointQueryExecutor) stores what onError gets and never reads it back, so on its own
+     * a failed read shows as an empty, Good result. An exception out of the query engine reaches
+     * HistoryWriter, which ends the dataset with that error: the Power Chart answers with an error
+     * and the RPC to Vision and Designer clients carries it.
+     */
+    static IllegalStateException readFailed(Exception e) {
+        String detail = e.getMessage();
+        if (!(e instanceof StatusRuntimeException) && e.getCause() instanceof StatusRuntimeException s) {
+            detail = detail + ": " + s.getMessage();
+        }
+        return new IllegalStateException("Factry Historian read failed: " + detail, e);
+    }
+
+    /**
+     * Errors that say Factry itself cannot be read (down, too slow, token refused), not that one
+     * measurement failed. Those fail the whole read: asking the next pen only adds to the wait.
+     */
+    static boolean failsEveryPen(Exception e) {
+        if (!(e instanceof StatusRuntimeException s)) {
+            return false;
+        }
+        return switch (s.getStatus().getCode()) {
+            case UNAVAILABLE, DEADLINE_EXCEEDED, UNAUTHENTICATED, CANCELLED -> true;
+            default -> false;
+        };
+    }
+
+    /** The quality a pen's column gets when Factry refuses that pen, with Factry's reason. */
+    private static QualityCode penFailed(Exception e) {
+        return QualityCode.Bad_Failure.derive("Factry Historian read failed: " + e.getMessage());
     }
 
     @Override
@@ -430,9 +595,12 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     }
 
     @Override
-    protected Optional<Integer> doQueryAggregated(AggregatedQueryOptions options, AggregatedPointProcessor processor) {
+    protected Optional<Integer> doQueryAggregated(AggregatedQueryOptions options, AggregatedPointProcessor ignition) {
         logger.debug("Aggregated query request: " + options);
         long startMs = System.currentTimeMillis();
+        // Ignition's processor is initialized once every pen has been read, with the pens that
+        // failed marked in its context (see HeldInit); the points are held until then.
+        HeldInit.Aggregated processor = new HeldInit.Aggregated(ignition);
 
         try {
             // Map each query key to its historian node AND initialize the processor with a
@@ -444,7 +612,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             // framework commits the shared result set, it aborted the ENTIRE query. mapKeysToNodes()
             // populates the context from queryForHistoricalNodes() and calls onInitialize() for us.
             Map<AggregatedQueryKey, ? extends HistoricalNode> keyToNode =
-                    mapKeysToNodes(options, processor, AggregatedQueryKey::source);
+                    mapKeysToNodes(options, new CountAsNumber(processor), AggregatedQueryKey::source);
 
             // mapKeysToNodes only initializes the processor when it resolves at least one node.
             // If NOTHING resolved, the processor is not initialized, so calling
@@ -476,11 +644,25 @@ public class FactryQueryEngine extends AbstractQueryEngine {
 
                 try {
                     String aggName = key.aggregationType().name();
+                    DataType type = keyToNode.get(key).dataType().orElse(DataType.Float8);
+                    if (type == DataType.String && !STRING_AGGREGATES.contains(aggName)) {
+                        // Factry refuses every other aggregate of a string measurement.
+                        logger.debug("Aggregate " + aggName + " is not supported for String tag: " + tagPath);
+                        processor.onKeyFailure(key, QualityCode.Bad_Unsupported);
+                        continue;
+                    }
+                    if (type == DataType.DateTime && !DATE_AGGREGATES.contains(aggName)) {
+                        // A sum or spread of dates is not a date; Count is the only number that fits.
+                        logger.debug("Aggregate " + aggName + " is not supported for DateTime tag: " + tagPath);
+                        processor.onKeyFailure(key, QualityCode.Bad_Unsupported);
+                        continue;
+                    }
 
+                    boolean linear = fillMode(key, keyToNode.get(key)) == FillMode.LINEAR;
                     if ("MinMax".equals(aggName)) {
                         // MinMax asks Factry for min and max, and gives each bucket both.
                         pointCount += queryEveryBucket(uuid, source, key, List.of("min", "max"), period, periodMs,
-                                options, processor);
+                                options, processor, linear);
                     } else {
                         String factryFunction = toFactryAggregateFunction(aggName);
                         DataType dataType = keyToNode.get(key).dataType().orElse(DataType.Float8);
@@ -490,19 +672,27 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                             factryFunction = "mean";
                         }
                         if (TIME_WEIGHTED_AVERAGE.equals(factryFunction) && options.getTimeRange().isPresent()) {
-                            pointCount += queryTimeWeightedAverage(uuid, source, key, period, periodMs, options,
-                                    processor);
+                            pointCount += queryTimeWeightedAverage(uuid, source, key, period, periodMs, linear,
+                                    options, processor);
                         } else if ("count".equals(factryFunction) || TIME_WEIGHTED_AVERAGE.equals(factryFunction)) {
                             pointCount += querySingleAggregate(uuid, source, key, factryFunction, period, options,
                                     processor);
                         } else {
                             pointCount += queryEveryBucket(uuid, source, key, List.of(factryFunction), period,
-                                    periodMs, options, processor);
+                                    periodMs, options, processor, linear);
                         }
                     }
                 } catch (Exception e) {
+                    // Factry itself cannot be read: the next pen would wait for the same timeout,
+                    // so fail the read now. With FillMode.DERIVED each pen is its own query, and
+                    // this exception also ends Ignition's loop over those queries.
+                    if (failsEveryPen(e)) {
+                        throw e;
+                    }
+                    // Mark only this pen, so the other pens still draw. This holds when it is the
+                    // only pen too: with FillMode.DERIVED each pen is its own query.
                     logger.error("Error querying aggregated data for: " + tagPath, e);
-                    processor.onKeyFailure(key, QualityCode.Bad);
+                    processor.onKeyFailure(key, penFailed(e));
                 }
             }
 
@@ -514,7 +704,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         } catch (Exception e) {
             logger.error("Error in aggregated query", e);
             processor.onError(e);
-            return Optional.empty();
+            throw readFailed(e);
         }
     }
 
@@ -658,11 +848,12 @@ public class FactryQueryEngine extends AbstractQueryEngine {
      * Ignition's "Average": Factry's twa over the Good samples (see {@link #aggregateRequest}),
      * up to now, with a point for every bucket. Ignition fills a bucket without one with a
      * neighbouring value marked Good, so the buckets before the first Good sample and after now
-     * get a Bad point without a value instead.
+     * get a Bad point without a value instead. An analog tag's buckets without samples get the
+     * average of the line through them ({@link #fillLinear}).
      */
     private int queryTimeWeightedAverage(
             String uuid, QualifiedPath source, AggregatedQueryKey key, String period, long periodMs,
-            AggregatedQueryOptions options, AggregatedPointProcessor processor) {
+            boolean linear, AggregatedQueryOptions options, AggregatedPointProcessor processor) {
         long startMs = options.getTimeRange().get().startTime().toEpochMilli();
         long rangeEndMs = options.getTimeRange().get().endTime().toEpochMilli();
         // Stop at now. Fill "previous" would carry the last value into the buckets after now,
@@ -682,9 +873,38 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                 }
             }
         }
-        int count = 0;
+        List<Long> starts = new ArrayList<>();
         for (long b = startMs; b < rangeEndMs; b += periodMs) {
-            Object value = b < endMs ? values.get(b) : null;
+            starts.add(b);
+        }
+        Object[] column = new Object[starts.size()];
+        for (int i = 0; i < column.length; i++) {
+            column[i] = starts.get(i) < endMs ? values.get(starts.get(i)) : null;
+        }
+        if (linear && endMs > startMs) {
+            // Factry's twa holds the last value through buckets without samples; an analog tag
+            // gets the straight line between its samples instead. The average of a line over a
+            // bucket is its value at the middle of the part averaged: up to the range end or now.
+            Set<Long> withSamples = new HashSet<>();
+            for (Series series : grpcClient.queryTimeseries(withRange(
+                    bucketStatusRequest(uuid, period), startMs, endMs).build()).getSeriesList()) {
+                for (SeriesPoint pt : series.getDataPointsList()) {
+                    withSamples.add(pt.getTimestamp());
+                }
+            }
+            long[] at = new long[column.length];
+            boolean[] empty = new boolean[column.length];
+            for (int i = 0; i < column.length; i++) {
+                long b = starts.get(i);
+                at[i] = b + (Math.min(b + periodMs, endMs) - b) / 2;
+                empty[i] = column[i] != null && !withSamples.contains(b);
+            }
+            fillLinear(uuid, at, empty, startMs, rangeEndMs, periodMs, null, new Object[][]{column});
+        }
+        int count = 0;
+        for (int i = 0; i < column.length; i++) {
+            long b = starts.get(i);
+            Object value = column[i];
             processor.onPointAvailable(key,
                     AggregatedDataPoint.<Object, AggregationType>builder(source, key.aggregationType())
                             // A Bad bucket has no value. Not NaN: the Power Chart streams history
@@ -780,7 +1000,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     private int queryEveryBucket(
             String uuid, QualifiedPath source, AggregatedQueryKey key, List<String> functions,
             String period, long periodMs, AggregatedQueryOptions options,
-            AggregatedPointProcessor processor) {
+            AggregatedPointProcessor processor, boolean linear) {
         TimeRange range = options.getTimeRange()
                 .orElseThrow(() -> new IllegalArgumentException("an aggregated read needs a time range"));
         long startMs = range.startTime().toEpochMilli();
@@ -809,17 +1029,54 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             }
         }
 
-        List<BucketFill.Bucket> buckets = BucketFill.fill(startMs, rangeEndMs, periodMs, nowMs, statuses,
-                ts -> samplesBefore(uuid, ts), SAMPLE_BEFORE_READS_PER_PEN, functions.contains("last"));
-        int count = 0;
-        for (BucketFill.Bucket bucket : buckets) {
-            for (int f = 0; f < functions.size(); f++) {
-                String function = functions.get(f);
-                Object value = switch (bucket.kind()) {
+        // The samples before the range, kept for the line through the first empty buckets.
+        List<List<BucketFill.Sample>> beforeRange = new ArrayList<>();
+        List<BucketFill.Bucket> buckets = BucketFill.fill(startMs, rangeEndMs, periodMs, nowMs, statuses, ts -> {
+            List<BucketFill.Sample> before = samplesBefore(uuid, ts);
+            if (ts == startMs) {
+                beforeRange.add(before);
+            }
+            return before;
+        }, SAMPLE_BEFORE_READS_PER_PEN, functions.contains("last"));
+        Object[][] values = new Object[functions.size()][buckets.size()];
+        for (int f = 0; f < functions.size(); f++) {
+            String function = functions.get(f);
+            for (int i = 0; i < buckets.size(); i++) {
+                BucketFill.Bucket bucket = buckets.get(i);
+                values[f][i] = switch (bucket.kind()) {
                     case GOOD_SAMPLES -> "last".equals(function) ? bucket.value() : good.get(f).get(bucket.start());
                     case HELD -> heldValue(function, bucket.value());
                     case BAD -> null;
                 };
+            }
+        }
+        if (linear) {
+            // One value for every function: the line's at the bucket end (or now), stamped at the
+            // bucket start, as Ignition's own historians give an empty analog block (its
+            // LastValue and MinMax see the line at the block start and end, and keep the end).
+            // The value at the start would kink the line at every sample.
+            long blockEndMs = Math.min(rangeEndMs, nowMs);
+            long[] at = new long[buckets.size()];
+            boolean[] empty = new boolean[buckets.size()];
+            for (int i = 0; i < buckets.size(); i++) {
+                at[i] = Math.min(buckets.get(i).start() + periodMs, blockEndMs);
+                empty[i] = buckets.get(i).kind() == BucketFill.Kind.HELD;
+            }
+            List<Object[]> interpolated = new ArrayList<>();
+            for (int f = 0; f < functions.size(); f++) {
+                if (INTERPOLATED.contains(functions.get(f))) {
+                    interpolated.add(values[f]);
+                }
+            }
+            fillLinear(uuid, at, empty, startMs, rangeEndMs, periodMs,
+                    beforeRange.isEmpty() ? null : beforeRange.get(0), interpolated.toArray(new Object[0][]));
+        }
+        int count = 0;
+        for (int i = 0; i < buckets.size(); i++) {
+            BucketFill.Bucket bucket = buckets.get(i);
+            for (int f = 0; f < functions.size(); f++) {
+                String function = functions.get(f);
+                Object value = values[f][i];
                 // No value is a Bad point. Not NaN: the Power Chart streams history as strict
                 // JSON, which throws at a NaN (a variance of one sample can be one). A null
                 // reads as 0.0 in a Float column, but its quality stays Bad.
@@ -840,6 +1097,234 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         return count;
     }
 
+    /**
+     * The functions whose empty buckets an analog tag fills on the straight line between its
+     * neighbours. A sum, spread, variance or standard deviation of an empty bucket stays as it is
+     * (see {@link #heldValue}), as Ignition's own historians never interpolate those.
+     */
+    private static final Set<String> INTERPOLATED = Set.of("min", "max", "mean", "last");
+
+    /**
+     * Up to this many runs of empty buckets, each gets two one-sample reads; with more, the span
+     * from the first run to the last is read raw once. Tests change it.
+     */
+    int linearEdgeReadRuns = 4;
+
+    /**
+     * Most samples per status in that one raw read; a span holding more (a dense tag with a few
+     * gaps) falls back to the one-sample reads, capped by {@link #linearRunsPerPen}. Tests lower it.
+     */
+    int linearRawLimit = 10_000;
+
+    /** Most runs read with one-sample reads per analog pen; the rest hold. Tests lower it. */
+    int linearRunsPerPen = 10;
+
+    /** Whether a failed read around empty buckets was logged; it only costs the line. */
+    private volatile boolean linearReadFailureLogged;
+
+    /**
+     * Gives each empty bucket of an analog tag one value, for every function alike (a minimum,
+     * maximum, mean or last value of an empty bucket are all the same), on the straight line
+     * from the last sample before its run of empty buckets to the first sample after it, each at
+     * its own time, as Ignition's own historians interpolate an analog tag.
+     *
+     * <p>Those samples: with up to {@link #linearEdgeReadRuns} runs, two small reads per run, the
+     * last sample before it (descending, limit 1 per status) and the first after it (ascending,
+     * limit 1 per status). With more (a tag stored once a minute in a chart of 300 points has a
+     * run between every two samples), one raw read from the bucket before the first run to the
+     * bucket after the last, limit {@link #linearRawLimit} per status; when it reaches the limit,
+     * the small reads again, for at most {@link #linearRunsPerPen} runs. The first run reuses the
+     * sample before the range when already read, and after a past range the first sample after
+     * it is read up to now. The line needs the latest sample on each side to be Good (else Bad
+     * time), and a sample after the run: toward now nothing is extrapolated. A run without that,
+     * past the cap, or whose read fails keeps the value it had (held): the line is never worth
+     * failing a pen.
+     *
+     * @param at      per bucket, the time whose value on the line it gets
+     * @param empty   per bucket, whether it has no samples and holds a Good value
+     * @param before  the samples before the range when already read, else null
+     * @param columns per function to fill, its value per bucket; replaced in place
+     */
+    private void fillLinear(String uuid, long[] at, boolean[] empty, long startMs,
+                            long rangeEndMs, long periodMs, List<BucketFill.Sample> before, Object[][] columns) {
+        if (columns.length == 0) {
+            return;
+        }
+        long nowMs = now.getAsLong();
+        long endMs = Math.min(rangeEndMs, nowMs);
+        List<int[]> runs = new ArrayList<>();
+        for (int i = 0; i < empty.length; i++) {
+            if (empty[i]) {
+                int j = i;
+                while (j + 1 < empty.length && empty[j + 1]) {
+                    j++;
+                }
+                runs.add(new int[]{i, j});
+                i = j;
+            }
+        }
+        if (runs.isEmpty()) {
+            return;
+        }
+        // The samples on each side of each run, as [before, after]; null where not read.
+        List<BucketFill.Sample[]> sides;
+        try {
+            sides = runs.size() > linearEdgeReadRuns
+                    ? spanSides(uuid, runs, empty.length, startMs, rangeEndMs, periodMs, before)
+                    : null;
+            if (sides == null) {
+                sides = new ArrayList<>();
+                for (int r = 0; r < runs.size(); r++) {
+                    sides.add(r < linearRunsPerPen
+                            ? edgeSides(uuid, runs.get(r), empty.length, startMs, rangeEndMs, periodMs, before)
+                            : null);
+                }
+            }
+        } catch (RuntimeException e) {
+            if (!linearReadFailureLogged) {
+                linearReadFailureLogged = true;
+                logger.debug("Could not read the samples around empty buckets of " + uuid
+                        + "; they hold their value instead (logged once)", e);
+            }
+            return;
+        }
+        for (int r = 0; r < runs.size(); r++) {
+            BucketFill.Sample[] side = sides.get(r);
+            if (side == null) {
+                continue;
+            }
+            for (int k = runs.get(r)[0]; k <= runs.get(r)[1]; k++) {
+                Double v = lineAt(at[k], side[0], side[1]);
+                if (v != null) {
+                    for (Object[] column : columns) {
+                        column[k] = v;
+                    }
+                }
+            }
+        }
+    }
+
+    /** Where the samples after a run are looked for: up to this time (the run's end when none). */
+    private static long afterEnd(int last, int buckets, long runEnd, long periodMs, long endMs, long rangeEndMs,
+                                 long nowMs) {
+        return last + 1 < buckets ? Math.min(runEnd + periodMs, endMs) : rangeEndMs < nowMs ? nowMs : runEnd;
+    }
+
+    /** The samples on each side of one run, from two one-sample reads. */
+    private BucketFill.Sample[] edgeSides(String uuid, int[] run, int buckets, long startMs,
+                                          long rangeEndMs, long periodMs, List<BucketFill.Sample> before) {
+        long nowMs = now.getAsLong();
+        long endMs = Math.min(rangeEndMs, nowMs);
+        long runStart = startMs + run[0] * periodMs;
+        long runEnd = Math.min(startMs + (run[1] + 1) * periodMs, endMs);
+        long afterEnd = afterEnd(run[1], buckets, runEnd, periodMs, endMs, rangeEndMs, nowMs);
+        // The bucket before a run has samples; before the range, the last one may be old.
+        BucketFill.Sample a = latest(run[0] > 0 ? edgeSamples(uuid, runStart - periodMs, runStart, true)
+                : before != null ? before : samplesBefore(uuid, runStart));
+        BucketFill.Sample b = afterEnd > runEnd ? earliest(edgeSamples(uuid, runEnd, afterEnd, false)) : null;
+        return new BucketFill.Sample[]{a, b};
+    }
+
+    /**
+     * The samples on each side of every run, from one raw read of the span they cover; null when
+     * the span holds more than {@link #linearRawLimit} samples of one status.
+     */
+    private List<BucketFill.Sample[]> spanSides(String uuid, List<int[]> runs, int buckets,
+                                                long startMs, long rangeEndMs, long periodMs,
+                                                List<BucketFill.Sample> before) {
+        long nowMs = now.getAsLong();
+        long endMs = Math.min(rangeEndMs, nowMs);
+        int[] firstRun = runs.get(0);
+        int[] lastRun = runs.get(runs.size() - 1);
+        long from = startMs + Math.max(0, firstRun[0] - 1) * periodMs;
+        long lastEnd = Math.min(startMs + (lastRun[1] + 1) * periodMs, endMs);
+        long to = Math.min(lastEnd + periodMs, endMs);
+        List<BucketFill.Sample> samples = new ArrayList<>();
+        if (to > from) {
+            QueryTimeseriesResponse reply = grpcClient.queryTimeseries(withRange(QueryTimeseriesRequest.newBuilder()
+                    .addMeasurementUUIDs(uuid).addGroupBy("status").setLimit(linearRawLimit), from, to).build());
+            for (Series series : reply.getSeriesList()) {
+                if (series.getDataPointsCount() >= linearRawLimit) {
+                    return null;
+                }
+                boolean isGood = isGoodStatus(seriesStatus(series));
+                for (SeriesPoint pt : series.getDataPointsList()) {
+                    samples.add(new BucketFill.Sample(pt.getTimestamp(), protoValueToJava(pt.getValue()), isGood));
+                }
+            }
+        }
+        if (firstRun[0] == 0) {
+            samples.addAll(before != null ? before : samplesBefore(uuid, startMs));
+        }
+        if (lastRun[1] == buckets - 1 && rangeEndMs < nowMs) {
+            samples.addAll(edgeSamples(uuid, rangeEndMs, nowMs, false));
+        }
+        samples.sort(Comparator.comparingLong(BucketFill.Sample::ts));
+        List<BucketFill.Sample[]> out = new ArrayList<>();
+        int next = 0;
+        for (int[] run : runs) {
+            long runStart = startMs + run[0] * periodMs;
+            long runEnd = Math.min(startMs + (run[1] + 1) * periodMs, endMs);
+            while (next < samples.size() && samples.get(next).ts() < runStart) {
+                next++;
+            }
+            BucketFill.Sample a = next > 0 ? samples.get(next - 1) : null;
+            // The run has no samples, so the first at or after its start is the first after it,
+            // unless toward now (nothing after a range that ends at or after now).
+            BucketFill.Sample b = next < samples.size()
+                    && afterEnd(run[1], buckets, runEnd, periodMs, endMs, rangeEndMs, nowMs) > runEnd
+                    ? samples.get(next) : null;
+            out.add(new BucketFill.Sample[]{a, b});
+        }
+        return out;
+    }
+
+    /** The last ({@code desc}) or first sample of each status in [from, to). */
+    private List<BucketFill.Sample> edgeSamples(String uuid, long fromMs, long toMs, boolean desc) {
+        List<BucketFill.Sample> out = new ArrayList<>();
+        for (Series series : grpcClient.queryTimeseries(withRange(QueryTimeseriesRequest.newBuilder()
+                .addMeasurementUUIDs(uuid).addGroupBy("status").setDesc(desc).setLimit(1), fromMs, toMs).build())
+                .getSeriesList()) {
+            boolean isGood = isGoodStatus(seriesStatus(series));
+            for (SeriesPoint pt : series.getDataPointsList()) {
+                out.add(new BucketFill.Sample(pt.getTimestamp(), protoValueToJava(pt.getValue()), isGood));
+            }
+        }
+        return out;
+    }
+
+    private static BucketFill.Sample latest(List<BucketFill.Sample> samples) {
+        BucketFill.Sample out = null;
+        for (BucketFill.Sample s : samples) {
+            if (out == null || s.ts() > out.ts()) {
+                out = s;
+            }
+        }
+        return out;
+    }
+
+    private static BucketFill.Sample earliest(List<BucketFill.Sample> samples) {
+        BucketFill.Sample out = null;
+        for (BucketFill.Sample s : samples) {
+            if (out == null || s.ts() < out.ts()) {
+                out = s;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The value at {@code ts} on the line from {@code a} to {@code b}; null when either is
+     * missing, not Good or not a number.
+     */
+    static Double lineAt(long ts, BucketFill.Sample a, BucketFill.Sample b) {
+        if (a == null || b == null || !a.good() || !b.good() || !(a.value() instanceof Number va)
+                || !(b.value() instanceof Number vb) || b.ts() <= a.ts()) {
+            return null;
+        }
+        double from = va.doubleValue();
+        return from + (vb.doubleValue() - from) * (ts - a.ts()) / (b.ts() - a.ts());
+    }
     /**
      * Whether a bucket's value is right. With several Good statuses in one bucket ("Good",
      * "GoodLocalOverride"; only data from other collectors has them), Factry aggregates each on
@@ -1035,7 +1520,8 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             Instant createdTime = m.hasCreatedAt()
                     ? Instant.ofEpochSecond(m.getCreatedAt().getSeconds(), m.getCreatedAt().getNanos())
                     : Instant.EPOCH;
-            return Optional.of(new FactryRecord(m.getUuid(), path, m.getDatatype(), createdTime));
+            return Optional.of(new FactryRecord(m.getUuid(), path, m.getDatatype(),
+                    ignitionDataType(tagPath, m), deadbandStyle(tagPath, m), createdTime));
         }
 
         // Try asset
@@ -1048,6 +1534,56 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         }
 
         return Optional.empty();
+    }
+
+    /** The tag's Ignition data type: from the metadata this gateway has, else the measurement's setting. */
+    private String ignitionDataType(String tagPath, Measurement m) {
+        return measurementCache.tagProperty(tagPath, m, settings.getCollectorUUID(),
+                MeasurementCache.IGNITION_DATA_TYPE, MeasurementCache.IGNITION_DATA_TYPE_SETTING);
+    }
+
+    /**
+     * The tag's Deadband Style: from the metadata, which is current on the gateway that
+     * historizes the tag, else the measurement's setting, for other gateways and before the
+     * metadata arrives.
+     */
+    private String deadbandStyle(String tagPath, Measurement m) {
+        return measurementCache.tagProperty(tagPath, m, settings.getCollectorUUID(),
+                MeasurementCache.DEADBAND_STYLE, MeasurementCache.DEADBAND_STYLE_SETTING);
+    }
+
+    /**
+     * Tells Ignition each tag's Deadband Style, as Core's historian does, so the aggregates
+     * Ignition computes itself from raw points hold a discrete tag instead of interpolating it.
+     */
+    @Override
+    protected Optional<PropertySet> getProcessorProperties(HistoricalNode node) {
+        Optional<PropertySet> properties = super.getProcessorProperties(node);
+        if (node instanceof FactryRecord r && r.deadbandStyle().isPresent()) {
+            PropertySet set = properties.orElseGet(BasicPropertySet::new);
+            set.set(TagHistoryProps.HistoricalDeadbandStyle, r.deadbandStyle().get());
+            return Optional.of(set);
+        }
+        return properties;
+    }
+
+    /**
+     * How a pen fills buckets without samples: as the query asks, else (FillMode.DERIVED, which
+     * the charts and queryTagHistory send) by the tag, as Ignition's own historians do. Only
+     * LINEAR changes what the module returns; every other mode holds as before.
+     */
+    static FillMode fillMode(AggregatedQueryKey key, HistoricalNode node) {
+        FillMode asked = key.fillMode();
+        if (node instanceof FactryRecord r) {
+            DataType type = r.dataType().orElse(null);
+            if (type == DataType.String || type == DataType.Boolean || type == DataType.DateTime) {
+                return FillMode.PREV;
+            }
+            if (asked == null || asked == FillMode.DERIVED) {
+                return r.derivedFill();
+            }
+        }
+        return asked == null || asked == FillMode.DERIVED ? FillMode.PREV : asked;
     }
 
     private String lookupUUID(String tagPath) {
@@ -1108,6 +1644,20 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     private static boolean isGoodStatus(String status) {
         return statusToQuality(status) == QualityCode.Good;
     }
+
+    /**
+     * Aggregates of a String tag: Factry 8.2.3 refuses every other aggregate of a string
+     * measurement (checked live), so those read Bad_Unsupported, like a Sum of dates.
+     */
+    private static final Set<String> STRING_AGGREGATES = Set.of("LastValue", "Count");
+
+    /**
+     * The aggregates of a DateTime tag. Factry keeps dates as epoch milliseconds, so their
+     * minimum, maximum, last value and averages are dates too, and Count is a count. Sum, Range,
+     * Variance and StdDev of dates are not dates.
+     */
+    private static final Set<String> DATE_AGGREGATES = Set.of(
+            "Average", "SimpleAverage", "MinMax", "Minimum", "Maximum", "LastValue", "Count");
 
     static Object protoValueToJava(com.google.protobuf.Value value) {
         if (value == null) {
