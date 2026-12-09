@@ -23,8 +23,13 @@ import io.factry.historian.proto.Points;
 import io.factry.historian.proto.QueryTimeseriesRequest;
 import io.factry.historian.proto.QueryTimeseriesResponse;
 import io.factry.historian.proto.RegisterCollectorSchema;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
@@ -61,6 +66,7 @@ public class FactryGrpcClient {
 
     private static final long WRITE_DEADLINE_SECONDS = ModuleProperties.getWriteDeadlineSeconds();
     private static final String CA_CERT_RESOURCE = "factry-historian-ca.crt";
+    private static final String FRAME_LOGGER = "io.grpc.netty.shaded.io.grpc.netty.NettyClientHandler";
 
     /**
      * Guards channel/stub access during reconfiguration.
@@ -71,12 +77,26 @@ public class FactryGrpcClient {
     private volatile ManagedChannel channel;
     private volatile HistorianGrpc.HistorianBlockingStub blockingStub;
     private volatile boolean connected = true;
+    private volatile String collectorUUID;
 
     public FactryGrpcClient(String host, int port, String collectorUUID, String token,
                             boolean useTls, boolean skipTlsVerification, String customCaCert) {
+        keepTokenOutOfFrameLog();
         buildChannel(host, port, collectorUUID, token, useTls, skipTlsVerification, customCaCert);
         logger.info("gRPC client created ({}), target={}:{}, collectorUUID={}",
                 tlsLabel(useTls, skipTlsVerification), host, port, collectorUUID);
+    }
+
+    /**
+     * Netty's HTTP/2 frame logger writes every request header at DEBUG, the collector token
+     * included. Giving it its own INFO level stops a broad io.grpc or root DEBUG from reaching it.
+     * A level an admin set on this exact logger is kept: then the frames are wanted.
+     */
+    static void keepTokenOutOfFrameLog() {
+        if (LoggerFactory.getLogger(FRAME_LOGGER) instanceof ch.qos.logback.classic.Logger frameLogger
+                && frameLogger.getLevel() == null) {
+            frameLogger.setLevel(ch.qos.logback.classic.Level.INFO);
+        }
     }
 
     public CreatePointsReply createPoints(Points points) {
@@ -118,6 +138,32 @@ public class FactryGrpcClient {
         channelLock.readLock().lock();
         try {
             return blockingStub.getMeasurementsByFilter(request);
+        } finally {
+            channelLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Same call as {@link #getMeasurementsByFilter}, bounded by the write deadline. For the small
+     * single-name lookups on the store-and-forward path, so a Factry that accepts the connection
+     * but never answers cannot block the write. Not for the full cache refresh, which pages
+     * through every measurement and can take longer.
+     */
+    public Measurements getMeasurementsByFilterWithDeadline(GetMeasurementsByFilterRequest request) {
+        logger.debug("Sending GetMeasurementsByFilter with deadline");
+        channelLock.readLock().lock();
+        try {
+            Measurements reply = blockingStub
+                    .withDeadlineAfter(WRITE_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getMeasurementsByFilter(request);
+            connected = true;
+            return reply;
+        } catch (StatusRuntimeException e) {
+            Status.Code code = e.getStatus().getCode();
+            if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED) {
+                connected = false;
+            }
+            throw e;
         } finally {
             channelLock.readLock().unlock();
         }
@@ -191,6 +237,11 @@ public class FactryGrpcClient {
         } finally {
             channelLock.readLock().unlock();
         }
+    }
+
+    /** The UUID of the collector this client writes as. */
+    public String getCollectorUUID() {
+        return collectorUUID;
     }
 
     public CreateMeasurementsReply createMeasurements(CreateMeasurementsRequest request) {
@@ -272,13 +323,27 @@ public class FactryGrpcClient {
                     .build();
         }
 
+        this.collectorUUID = collectorUUID;
         Metadata headers = new Metadata();
         headers.put(COLLECTOR_UUID_KEY, collectorUUID);
         headers.put(AUTHORIZATION_KEY, "Bearer " + token);
 
         this.blockingStub = HistorianGrpc.newBlockingStub(channel)
-                .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
+                .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers), FRAME_LOG_GUARD);
     }
+
+    /**
+     * Checks the frame logger before every call: a logback reload (a scan, or levels reset on the
+     * Logs page) clears its level, and the next call would log the token again.
+     */
+    private static final ClientInterceptor FRAME_LOG_GUARD = new ClientInterceptor() {
+        @Override
+        public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+                MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+            keepTokenOutOfFrameLog();
+            return next.newCall(method, callOptions);
+        }
+    };
 
     /**
      * Build a TrustManagerFactory that trusts the JVM's default (system/public) CAs plus the
@@ -398,6 +463,15 @@ public class FactryGrpcClient {
 
     public boolean isShutdown() {
         return channel.isShutdown();
+    }
+
+    /** Whether {@code e} says Factry could not be reached in time: UNAVAILABLE or DEADLINE_EXCEEDED. */
+    static boolean isConnectionError(Throwable e) {
+        if (!(e instanceof StatusRuntimeException)) {
+            return false;
+        }
+        Status.Code code = ((StatusRuntimeException) e).getStatus().getCode();
+        return code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED;
     }
 
     public boolean isConnected() {
