@@ -108,6 +108,25 @@ class FactryHistorianSettingsTest {
         assertDoesNotThrow(s::validate);
     }
 
+    // --- token ---
+
+    @Test
+    void applyTokenDefaults_tokenThatIsNotAJwt_failsWithoutShowingTheToken() {
+        for (String token : new String[]{"eyJhbGciOi\"quoted\".eyJ1dWlkIjoi.secretPart", "onlyOnePart", "a.b", "a.b.c.d"}) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> new FactryHistorianSettings().applyTokenDefaults(token));
+            assertTrue(e.getMessage().startsWith("Invalid token: not a valid JWT"));
+            assertFalse(e.getMessage().contains("secretPart") || e.getMessage().contains("onlyOnePart"));
+        }
+    }
+
+    @Test
+    void applyTokenDefaults_blankToken_fails() {
+        for (String token : new String[]{null, "", " \n "}) {
+            assertThrows(IllegalArgumentException.class, () -> new FactryHistorianSettings().applyTokenDefaults(token));
+        }
+    }
+
     // --- custom CA certificate ---
 
     @Test
@@ -123,5 +142,12 @@ class FactryHistorianSettingsTest {
         s.setCustomCaCert("-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----");
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class, s::validate);
         assertTrue(e.getMessage().toLowerCase().contains("custom ca certificate"), e.getMessage());
+    }
+
+    @Test
+    void toString_leavesTheTokenOut() {
+        FactryHistorianSettings s = validSettings();
+        s.setToken("header.payload.signature");
+        assertFalse(s.toString().contains("signature"));
     }
 }
