@@ -7,6 +7,9 @@ import com.google.protobuf.util.Timestamps;
 import com.inductiveautomation.ignition.gateway.model.GatewayContext;
 import io.factry.historian.proto.Assets;
 import io.factry.historian.proto.Collectors;
+import io.factry.historian.proto.CreateMeasurement;
+import io.factry.historian.proto.CreateMeasurementsReply;
+import io.factry.historian.proto.CreateMeasurementsRequest;
 import io.factry.historian.proto.GetMeasurementsByFilterRequest;
 import io.factry.historian.proto.Measurement;
 import io.factry.historian.proto.Measurements;
@@ -56,8 +59,10 @@ class FakeFactryClient extends FactryGrpcClient {
         return addMeasurement(Measurement.newBuilder().setName(name).setDatatype(datatype));
     }
 
+    private int added;
+
     private String addMeasurement(Measurement.Builder m) {
-        String uuid = "uuid-" + (measurements.size() + 1);
+        String uuid = "uuid-" + (++added);
         measurements.put(uuid, m.setUuid(uuid).setStatus("Active").setCollectorUUID("collector").build());
         points.put(uuid, new ArrayList<>());
         return uuid;
@@ -84,6 +89,30 @@ class FakeFactryClient extends FactryGrpcClient {
     public Measurements getMeasurementsByFilter(GetMeasurementsByFilterRequest request) {
         return Measurements.newBuilder().addAllMeasurements(measurements.values())
                 .setTotal(measurements.size()).build();
+    }
+
+    @Override
+    public Measurements getMeasurementsByFilterWithDeadline(GetMeasurementsByFilterRequest request) {
+        return getMeasurementsByFilter(request);
+    }
+
+    /** Every CreateMeasurements request, in order. */
+    final List<CreateMeasurementsRequest> creates = new ArrayList<>();
+
+    /** Creates the measurements as Active ones of this collector, as Factry does. */
+    @Override
+    public CreateMeasurementsReply createMeasurements(CreateMeasurementsRequest request) {
+        creates.add(request);
+        for (CreateMeasurement c : request.getMeasurementsList()) {
+            addMeasurement(Measurement.newBuilder().setName(c.getName()).setDatatype(c.getDataType())
+                    .setSettings(c.getSettings()));
+        }
+        return CreateMeasurementsReply.getDefaultInstance();
+    }
+
+    /** Deletes a measurement, as an operator in Factry can. */
+    void delete(String uuid) {
+        measurements.remove(uuid);
     }
 
     @Override

@@ -2,6 +2,9 @@ package io.factry.historian.gateway;
 
 import com.google.protobuf.Struct;
 import com.google.protobuf.Value;
+import com.inductiveautomation.ignition.common.sqltags.history.InterpolationMode;
+import com.inductiveautomation.ignition.common.sqltags.model.types.DataType;
+import com.inductiveautomation.ignition.common.sqltags.model.types.DataTypeClass;
 import io.factry.historian.proto.Asset;
 import io.factry.historian.proto.AssetProperties;
 import io.factry.historian.proto.AssetProperty;
@@ -14,6 +17,7 @@ import io.factry.historian.proto.GetAssetsRequest;
 import io.factry.historian.proto.GetMeasurementsByFilterRequest;
 import io.factry.historian.proto.Measurement;
 import io.factry.historian.proto.MetadataProperty;
+import io.factry.historian.proto.MigrateMeasurementSettings;
 import io.factry.historian.proto.MeasurementRequest;
 import io.factry.historian.proto.Measurements;
 import io.factry.historian.proto.Pagination;
@@ -28,6 +32,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -42,6 +47,17 @@ public class MeasurementCache {
     private volatile ConcurrentHashMap<String, String> tagPathToUUID = new ConcurrentHashMap<>();
     private volatile ConcurrentHashMap<String, Measurement> uuidToMeasurement = new ConcurrentHashMap<>();
     private final Set<String> pendingCreations = ConcurrentHashMap.newKeySet();
+    /**
+     * Measurements that are not Active (Discovered, Paused, ...) by name, for the write path
+     * only: browse and query see Active measurements. Rebuilt on every refresh, so a name that
+     * exists only in another status costs no lookup per flush.
+     */
+    private volatile ConcurrentHashMap<String, Measurement> inactiveByName = new ConcurrentHashMap<>();
+    /**
+     * Tag paths for which this collector has asked Factry once to create its own measurement,
+     * although another collector's had the name (see {@link WriteRefusal#OTHER_COLLECTOR}).
+     */
+    private final Set<String> ownCreationTried = ConcurrentHashMap.newKeySet();
 
     private volatile ConcurrentHashMap<String, String> assetNameToUUID = new ConcurrentHashMap<>();
     private volatile ConcurrentHashMap<String, Asset> uuidToAsset = new ConcurrentHashMap<>();
@@ -51,16 +67,37 @@ public class MeasurementCache {
     /** Measurement UUID → collector name, for grouping in the browse tree. */
     private volatile ConcurrentHashMap<String, String> measurementToCollectorName = new ConcurrentHashMap<>();
 
-    /** Metadata properties cached from doStoreMetadata, applied when creating measurements. */
-    private final ConcurrentHashMap<String, Map<String, String>> pendingMetadata = new ConcurrentHashMap<>();
+    /**
+     * Metadata properties cached from doStoreMetadata, applied when creating measurements.
+     * Creating a measurement does not remove them: Ignition sends them at start and on a change
+     * only, so a measurement created again later (deleted in Factry) would get none.
+     */
+    private final ConcurrentHashMap<String, Map<String, String>> tagMetadata = new ConcurrentHashMap<>();
+
+    /** Set once a refresh has listed Factry's measurements. */
+    private volatile boolean loaded;
 
     private final int pageSize = ModuleProperties.getMeasurementCachePageSize();
 
+    /** Sleeps between the polls for a just-created measurement: about 3 s in all. */
+    private final long[] pollBackoffMs;
+
+    public MeasurementCache() {
+        this(new long[] {100L, 200L, 400L, 800L, 1500L});
+    }
+
+    /** For tests, which poll without waiting. */
+    MeasurementCache(long[] pollBackoffMs) {
+        this.pollBackoffMs = pollBackoffMs.clone();
+    }
+
     public void refresh(FactryGrpcClient grpcClient) {
         try {
+            String ownCollectorUUID = grpcClient.getCollectorUUID();
             // Fetch all measurements using pagination
-            Map<String, String> freshPaths = new HashMap<>();
+            Map<String, Measurement> freshByName = new HashMap<>();
             Map<String, Measurement> freshMeasurements = new HashMap<>();
+            Map<String, Measurement> freshInactive = new HashMap<>();
             long offset = 0;
             long serverTotal = Long.MAX_VALUE;
 
@@ -83,20 +120,29 @@ public class MeasurementCache {
                 }
 
                 for (Measurement m : response.getMeasurementsList()) {
-                    if ("active".equalsIgnoreCase(m.getStatus())) {
-                        freshPaths.put(m.getName(), m.getUuid());
+                    if (isActive(m)) {
+                        putPreferringOwn(freshByName, m, ownCollectorUUID);
                         freshMeasurements.put(m.getUuid(), m);
                     } else {
-                        logger.debug("Skipping measurement '{}' with status '{}'", m.getName(), m.getStatus());
+                        putPreferringOwn(freshInactive, m, ownCollectorUUID);
                     }
                 }
                 offset += pageCount;
             }
 
+            Map<String, String> freshPaths = new HashMap<>();
+            for (Measurement m : freshByName.values()) {
+                freshPaths.put(m.getName(), m.getUuid());
+            }
+
+            inactiveByName = new ConcurrentHashMap<>(freshInactive);
             // Swap in freshly-built maps by reference so deleted measurements don't linger and
-            // concurrent readers never observe a half-filled map.
+            // concurrent readers never observe a half-filled map. The live UUID map gets the new
+            // measurements first, so a name found in the new path map always has its measurement.
+            uuidToMeasurement.putAll(freshMeasurements);
             tagPathToUUID = new ConcurrentHashMap<>(freshPaths);
             uuidToMeasurement = new ConcurrentHashMap<>(freshMeasurements);
+            loaded = true;
             logger.info("Measurement cache refreshed, {} active of {} total from Factry",
                     freshPaths.size(), serverTotal == Long.MAX_VALUE ? offset : serverTotal);
 
@@ -177,8 +223,8 @@ public class MeasurementCache {
     }
 
     private String getOrCreateUUID(String tagPath, FactryGrpcClient grpcClient, Object value, String explicitDataType) {
-        // Fast path: already cached
-        String uuid = tagPathToUUID.get(tagPath);
+        // Fast path: already cached ("" when values for it are not written, see WriteRefusal)
+        String uuid = writeUUID(tagPath, grpcClient.getCollectorUUID());
         if (uuid != null) {
             logger.debug("Cache hit for '{}': uuid={}", tagPath, uuid);
             return uuid;
@@ -192,99 +238,39 @@ public class MeasurementCache {
             return "";
         }
 
-        // Prevent concurrent creation for the same tag path
-        if (!pendingCreations.add(tagPath)) {
-            logger.debug("Measurement creation already in progress for '{}'", tagPath);
-            return "";
-        }
-
-        try {
-            // Double-check cache after acquiring the "lock"
-            uuid = tagPathToUUID.get(tagPath);
-            if (uuid != null) {
-                return uuid;
-            }
-
-            logger.debug("Creating measurement for '{}' with dataType={}", tagPath, dataType);
-
-            CreateMeasurement createMeasurement = buildCreateMeasurement(
-                    tagPath, dataType, pendingMetadata.remove(tagPath));
-
-            CreateMeasurementsRequest request = CreateMeasurementsRequest.newBuilder()
-                    .addMeasurements(createMeasurement)
-                    .build();
-
-            grpcClient.createMeasurements(request);
-
-            // Poll until the measurement becomes visible in Factry. This runs on the
-            // store-and-forward thread, so keep it cheap: use a targeted single-measurement
-            // lookup (keyword filter) instead of a full cache reload, and a tight fixed
-            // backoff. This scales with the number of new tags, not the total measurement
-            // count. Total worst-case wait is ~3s rather than the old 7.5s.
-            long[] backoffMs = {100L, 200L, 400L, 800L, 1500L};
-            for (int attempt = 0; attempt < backoffMs.length; attempt++) {
-                try {
-                    Thread.sleep(backoffMs[attempt]);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-
-                uuid = fetchSingleMeasurementUUID(tagPath, grpcClient);
-                if (uuid != null) {
-                    logger.debug("Measurement UUID resolved for '{}' on attempt {}: {}", tagPath, attempt + 1, uuid);
-                    return uuid;
-                }
-                logger.debug("Measurement '{}' not visible yet, attempt {}/{}", tagPath, attempt + 1, backoffMs.length);
-            }
-
-            // Fallback: one full refresh in case the keyword filter never surfaced it
-            // (e.g. unusual characters in the path defeat the server-side keyword match).
-            refresh(grpcClient);
-            uuid = tagPathToUUID.get(tagPath);
-            if (uuid != null) {
-                logger.debug("Measurement UUID resolved for '{}' via fallback refresh: {}", tagPath, uuid);
-                return uuid;
-            }
-
-            logger.warn("Measurement UUID not found after create + retries for '{}'", tagPath);
-            return "";
-        } catch (Exception e) {
-            logger.error("Failed to create measurement for tag path: " + tagPath, e);
-            return "";
-        } finally {
-            pendingCreations.remove(tagPath);
-        }
+        return resolveMissing(Map.of(tagPath, dataType), grpcClient).getOrDefault(tagPath, "");
     }
 
     /**
-     * Resolve UUIDs for a batch of tag paths in a single gRPC round-trip.
+     * Resolve UUIDs for a batch of tag paths.
      *
-     * All paths already in the cache are returned immediately. For unknown paths:
-     * the ones not being created by another thread are batched into a single
-     * {@code CreateMeasurementsRequest}; then all missing paths (newly created plus
-     * those delegated to another thread) are polled together using targeted keyword
-     * lookups. This keeps the store-and-forward thread's cost proportional to the
-     * number of distinct new tags in the flush, not the number of points.
+     * All paths already in the cache are returned immediately; the others are resolved by
+     * {@link #resolveMissing}. This keeps the store-and-forward thread's cost proportional
+     * to the number of distinct new tags in the flush, not the number of points.
      *
      * @param tagPathToValue map from tag path to a representative value (used only for
      *                       data-type inference — the actual written values come from
      *                       the caller)
-     * @return map from tag path to UUID; absent entries mean creation failed (caller
-     *         should mark those points for S&amp;F retry)
+     * @return map from tag path to UUID; absent entries mean either that values for the
+     *         path are not written (see {@link #writeRefusal(String, String)}) or that the
+     *         measurement could not be resolved or created (caller should mark those points
+     *         for S&amp;F retry)
      */
     public Map<String, String> batchGetOrCreateUUIDs(
             Map<String, Object> tagPathToValue, FactryGrpcClient grpcClient) {
 
+        String collectorUUID = grpcClient.getCollectorUUID();
         Map<String, String> result = new HashMap<>();
 
         // Split into cache hits and paths that need a UUID.
         Map<String, String> pathToDataType = new LinkedHashMap<>();
         for (Map.Entry<String, Object> entry : tagPathToValue.entrySet()) {
             String path = entry.getKey();
-            String uuid = tagPathToUUID.get(path);
+            String uuid = writeUUID(path, collectorUUID);
             if (uuid != null) {
-                result.put(path, uuid);
+                if (!uuid.isEmpty()) {
+                    result.put(path, uuid);
+                }
             } else {
                 String dataType = toFactryDataType(entry.getValue());
                 if (dataType != null) {
@@ -294,118 +280,368 @@ public class MeasurementCache {
             }
         }
 
-        if (pathToDataType.isEmpty()) {
-            return result;
+        if (!pathToDataType.isEmpty()) {
+            result.putAll(resolveMissing(pathToDataType, grpcClient));
         }
+        return result;
+    }
+
+    /**
+     * Resolve UUIDs for tag paths the cache does not have, creating the measurements Factry
+     * does not have either.
+     *
+     * For each path not being created by another thread, Factry is first asked for the exact
+     * name ({@link #lookUpByName}): CreateMeasurements with a name that already exists does
+     * not return the existing measurement but adds a duplicate in status Discovered. What the
+     * lookup finds is cached. An Active measurement with the name is used; a name that exists
+     * only in another status is refused ({@link WriteRefusal#NOT_ACTIVE}) and not created
+     * again. When the measurement with the name is another collector's, this collector's own
+     * is created once per tag ({@link WriteRefusal#OTHER_COLLECTOR}). The names Factry does
+     * not have are batched into a single {@code CreateMeasurementsRequest}; then all missing
+     * paths (newly created plus those delegated to another thread) are polled together with
+     * the same lookup: until a measurement with the name turns up, or, for a name another
+     * collector had, until one of this collector's turns up.
+     *
+     * If Factry does not answer a lookup in time (UNAVAILABLE or DEADLINE_EXCEEDED), the
+     * rest is abandoned: nothing is created, and only the paths resolved so far are returned.
+     * One slow Factry costs a flush one write deadline, not one per new tag.
+     *
+     * @return map from tag path to UUID; absent entries were refused or could not be resolved
+     */
+    private Map<String, String> resolveMissing(Map<String, String> pathToDataType, FactryGrpcClient grpcClient) {
+        String collectorUUID = grpcClient.getCollectorUUID();
+        Map<String, String> result = new HashMap<>();
+        // Paths created although another collector's measurement has the name, and those of
+        // them whose creation Factry answered (or refused): tried, once the polling is done.
+        Set<String> clashes = new HashSet<>();
+        Set<String> triedClashes = new HashSet<>();
 
         // Separate paths this call will create from ones another thread is already
         // handling (pendingCreations guards against duplicate-creation races).
         List<String> toCreate = new ArrayList<>();
         List<String> alreadyPending = new ArrayList<>();
-        for (String path : pathToDataType.keySet()) {
-            if (pendingCreations.add(path)) {
-                // Double-check cache after acquiring the creation slot.
-                String uuid = tagPathToUUID.get(path);
-                if (uuid != null) {
-                    result.put(path, uuid);
-                    pendingCreations.remove(path);
-                } else {
-                    toCreate.add(path);
-                }
-            } else {
-                alreadyPending.add(path);
-            }
-        }
-
         try {
+            for (String path : pathToDataType.keySet()) {
+                if (!pendingCreations.add(path)) {
+                    alreadyPending.add(path);
+                    continue;
+                }
+                // Track the slot in toCreate right away so the finally below releases it
+                // even if the lookup throws.
+                toCreate.add(path);
+                // Double-check the cache after acquiring the creation slot, then Factry itself.
+                String uuid = writeUUID(path, collectorUUID);
+                if (uuid == null) {
+                    lookUpByName(path, grpcClient).forEach(m -> cacheMeasurement(m, collectorUUID));
+                    uuid = writeUUID(path, collectorUUID);
+                    Measurement other = writeTarget(path, collectorUUID);
+                    if (uuid == null && other != null) {
+                        logger.info("Measurement '{}' belongs to another collector ({}); asking Factry"
+                                + " once to create one for this collector", path, other.getCollectorUUID());
+                        clashes.add(path);
+                        continue;
+                    }
+                }
+                if (uuid != null) {
+                    logger.debug("Measurement '{}' already exists in Factry: '{}'", path, uuid);
+                    if (!uuid.isEmpty()) {
+                        result.put(path, uuid);
+                    }
+                    toCreate.remove(path);
+                    pendingCreations.remove(path);
+                }
+            }
+
             // One CreateMeasurementsRequest for all new paths.
             if (!toCreate.isEmpty()) {
                 CreateMeasurementsRequest.Builder req = CreateMeasurementsRequest.newBuilder();
                 for (String path : toCreate) {
                     req.addMeasurements(buildCreateMeasurement(
-                            path, pathToDataType.get(path), pendingMetadata.remove(path)));
+                            path, pathToDataType.get(path), tagMetadata.get(path)));
                 }
-                grpcClient.createMeasurements(req.build());
+                try {
+                    grpcClient.createMeasurements(req.build());
+                } catch (RuntimeException e) {
+                    if (!FactryGrpcClient.isConnectionError(e)) {
+                        triedClashes.addAll(clashes);
+                    }
+                    throw e;
+                }
+                triedClashes.addAll(clashes);
                 logger.info("Batch-created {} measurements in one gRPC call", toCreate.size());
             }
 
-            // Poll for all missing paths together (newly created + delegated).
+            // Poll for all missing paths together (newly created + delegated). This runs on
+            // the store-and-forward thread, so keep it cheap: targeted lookups and a tight
+            // fixed backoff, about 3 s of sleeps in the worst case.
             Set<String> stillMissing = new HashSet<>(toCreate);
             stillMissing.addAll(alreadyPending);
 
-            long[] backoffMs = {100L, 200L, 400L, 800L, 1500L};
-            for (int attempt = 0; attempt < backoffMs.length && !stillMissing.isEmpty(); attempt++) {
+            for (int attempt = 0; attempt < pollBackoffMs.length && !stillMissing.isEmpty(); attempt++) {
                 try {
-                    Thread.sleep(backoffMs[attempt]);
+                    Thread.sleep(pollBackoffMs[attempt]);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     break;
                 }
                 stillMissing.removeIf(path -> {
-                    String uuid = fetchSingleMeasurementUUID(path, grpcClient);
-                    if (uuid != null) {
-                        result.put(path, uuid);
-                        return true;
+                    lookUpByName(path, grpcClient).forEach(m -> cacheMeasurement(m, collectorUUID));
+                    String uuid = writeUUID(path, collectorUUID);
+                    if (uuid == null) {
+                        // Another collector's turned up: done, unless this is the clash we are
+                        // creating ours for, which waits for one of this collector's.
+                        return !clashes.contains(path) && writeTarget(path, collectorUUID) != null;
                     }
-                    return false;
+                    if (!uuid.isEmpty()) {
+                        result.put(path, uuid);
+                    }
+                    return true;
                 });
             }
 
-            // Fallback: full refresh for anything still not visible.
+            // Fallback: full refresh for anything still not visible (e.g. unusual characters
+            // in the path defeat the server-side keyword match).
             if (!stillMissing.isEmpty()) {
                 logger.warn("Batch: {} paths not visible after retries, triggering full refresh",
                         stillMissing.size());
                 refresh(grpcClient);
                 for (String path : stillMissing) {
-                    String uuid = tagPathToUUID.get(path);
-                    if (uuid != null) {
-                        result.put(path, uuid);
-                    } else {
+                    String uuid = writeUUID(path, collectorUUID);
+                    if (uuid == null && clashes.contains(path)) {
+                        logger.info("Factry made no measurement '{}' for this collector", path);
+                    } else if (uuid == null) {
                         logger.warn("Measurement not found after batch create + full refresh: '{}'", path);
+                    } else if (!uuid.isEmpty()) {
+                        result.put(path, uuid);
                     }
                 }
             }
         } catch (Exception e) {
-            logger.error("Batch measurement creation failed", e);
+            if (FactryGrpcClient.isConnectionError(e)) {
+                logger.warn("Factry did not answer while resolving measurements ({}), {} of {} new tag"
+                                + " paths left for store and forward to retry",
+                        e.getMessage(), pathToDataType.size() - result.size(), pathToDataType.size());
+            } else {
+                logger.error("Batch measurement creation failed", e);
+            }
         } finally {
             toCreate.forEach(pendingCreations::remove);
+            ownCreationTried.addAll(triedClashes);
         }
 
         return result;
     }
 
+    /** Page size of a single-name lookup, and the most pages it reads. */
+    private static final int LOOKUP_PAGE_SIZE = 50;
+    private static final int LOOKUP_MAX_PAGES = 5;
+    /** How often the "lookup stopped at its page bound" warning is repeated per tag at most. */
+    private static final long LOOKUP_BOUND_WARNING_INTERVAL_MS = 10 * 60 * 1000L;
+    private final ConcurrentHashMap<String, Long> lookupBoundWarnedAt = new ConcurrentHashMap<>();
+
     /**
-     * Targeted lookup of a single measurement by its exact name, used while polling for a
-     * just-created measurement to become visible. Uses the server-side keyword filter with a
-     * small page instead of reloading the entire cache (measurements, collectors, assets,
-     * asset properties), so a burst of new tags doesn't trigger repeated full reloads on the
-     * store-and-forward thread. On a hit the entry is inserted into the live maps so later
-     * lookups hit the fast path. Returns null if the measurement is not yet visible.
+     * Targeted lookup of a measurement by its exact name, used before creating a measurement
+     * (to reuse one Factry already has) and while polling for a just-created measurement to
+     * become visible. Uses the server-side keyword filter, bounded by the write deadline,
+     * instead of reloading the entire cache (measurements, collectors, assets, asset
+     * properties), so a burst of new tags doesn't trigger repeated full reloads on the
+     * store-and-forward thread. The keyword filter matches substrings, so a common name can
+     * have many matches: it reads further pages until an Active measurement with the name
+     * that this collector may write to turns up, up to {@link #LOOKUP_MAX_PAGES}.
+     *
+     * Returns every measurement with exactly that name, of any status; empty when Factry has
+     * none. A connection error (UNAVAILABLE, DEADLINE_EXCEEDED) is thrown, so the caller
+     * stops rather than waiting out the deadline once per tag. Any other error is logged and
+     * ends the lookup with the matches so far, so the measurement is created as before.
      */
-    private String fetchSingleMeasurementUUID(String tagPath, FactryGrpcClient grpcClient) {
+    private List<Measurement> lookUpByName(String tagPath, FactryGrpcClient grpcClient) {
+        String collectorUUID = grpcClient.getCollectorUUID();
+        List<Measurement> matches = new ArrayList<>();
         try {
-            GetMeasurementsByFilterRequest request = GetMeasurementsByFilterRequest.newBuilder()
-                    .setKeyword(tagPath)
-                    .setPagination(Pagination.newBuilder().setLimit(50).setOffset(0).build())
-                    .build();
-            Measurements response = grpcClient.getMeasurementsByFilter(request);
-            for (Measurement m : response.getMeasurementsList()) {
-                // Keyword search is fuzzy/substring, so match the exact name ourselves.
-                if (tagPath.equals(m.getName()) && "active".equalsIgnoreCase(m.getStatus())) {
-                    tagPathToUUID.put(m.getName(), m.getUuid());
-                    uuidToMeasurement.put(m.getUuid(), m);
-                    return m.getUuid();
+            long offset = 0;
+            for (int page = 1; ; page++) {
+                GetMeasurementsByFilterRequest request = GetMeasurementsByFilterRequest.newBuilder()
+                        .setKeyword(tagPath)
+                        .setPagination(Pagination.newBuilder().setLimit(LOOKUP_PAGE_SIZE).setOffset(offset).build())
+                        .build();
+                Measurements response = grpcClient.getMeasurementsByFilterWithDeadline(request);
+                for (Measurement m : response.getMeasurementsList()) {
+                    // Keyword search is fuzzy/substring, so match the exact name ourselves.
+                    if (tagPath.equals(m.getName())) {
+                        matches.add(m);
+                    }
+                }
+                int count = response.getMeasurementsCount();
+                offset += count;
+                boolean more = count == LOOKUP_PAGE_SIZE
+                        && (response.getTotal() == 0 || offset < response.getTotal());
+                if (!more || matches.stream().anyMatch(m -> writeRefusal(m, collectorUUID) == null)) {
+                    break;
+                }
+                if (page == LOOKUP_MAX_PAGES) {
+                    warnLookupBound(tagPath, offset, response.getTotal());
+                    break;
                 }
             }
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
+            if (FactryGrpcClient.isConnectionError(e)) {
+                throw e;
+            }
             logger.debug("Targeted lookup for '{}' failed: {}", tagPath, e.getMessage());
         }
-        return null;
+        return matches;
+    }
+
+    private void warnLookupBound(String tagPath, long read, long total) {
+        long now = System.currentTimeMillis();
+        Long last = lookupBoundWarnedAt.get(tagPath);
+        if (last == null || now - last >= LOOKUP_BOUND_WARNING_INTERVAL_MS) {
+            lookupBoundWarnedAt.put(tagPath, now);
+            logger.warn("Lookup of '{}' stopped after {} of {} keyword matches without finding an Active"
+                    + " measurement with that name (logged at most every 10 minutes per tag)", tagPath, read, total);
+        }
     }
 
     /**
-     * Remove a measurement from the cache by UUID so the next
-     * {@link #getOrCreateUUID} call will re-create it in Factry.
+     * Insert a measurement found by a lookup into the live maps, so later flushes hit the
+     * cache: an Active one into the maps browse and query use, any other into
+     * {@code inactiveByName}; under its name only if this collector's does not have it already.
+     */
+    private void cacheMeasurement(Measurement m, String collectorUUID) {
+        if (isActive(m)) {
+            uuidToMeasurement.put(m.getUuid(), m);
+            Measurement cached = getMeasurementByName(m.getName());
+            if (cached == null || !isOwnedBy(cached, collectorUUID) || isOwnedBy(m, collectorUUID)) {
+                tagPathToUUID.put(m.getName(), m.getUuid());
+            }
+        } else {
+            putPreferringOwn(inactiveByName, m, collectorUUID);
+        }
+    }
+
+    /** Why the module does not write a tag's values to the measurement Factry has under its name. */
+    public enum WriteRefusal {
+        /**
+         * Factry has a measurement with the name, but not an Active one (for example Discovered).
+         * Creating another would only add a Discovered duplicate, so the values are discarded
+         * until the measurement is Active, from the first cache refresh after that.
+         */
+        NOT_ACTIVE,
+        /**
+         * The measurement with the name belongs to another collector. Factry answers OK to
+         * CreatePoints for it but drops the points ("measurements were not defined on
+         * collector"). Measurement names are unique per time-series database, and nothing in
+         * the gRPC API tells which database a measurement is in, so the module asks Factry once
+         * per tag to create its own: if the other one is in another database, that gives an
+         * Active measurement to write to. If not, Factry adds a Discovered duplicate, which also
+         * tells later lookups and refreshes, after a restart too, that the module has tried.
+         */
+        OTHER_COLLECTOR
+    }
+
+    /**
+     * The one check of whether this collector may write to a measurement: null when it may (or
+     * when {@code m} is null), else why not. A measurement without a collector UUID, or a
+     * client without one, counts as this collector's, as before. Every write path uses it;
+     * browse and query keep every collector's measurements.
+     */
+    static WriteRefusal writeRefusal(Measurement m, String collectorUUID) {
+        if (m == null) {
+            return null;
+        }
+        if (!isOwnedBy(m, collectorUUID)) {
+            return WriteRefusal.OTHER_COLLECTOR;
+        }
+        return isActive(m) ? null : WriteRefusal.NOT_ACTIVE;
+    }
+
+    private static boolean isOwnedBy(Measurement m, String collectorUUID) {
+        return collectorUUID == null || collectorUUID.isEmpty() || m.getCollectorUUID().isEmpty()
+                || collectorUUID.equalsIgnoreCase(m.getCollectorUUID());
+    }
+
+    private static boolean isActive(Measurement m) {
+        return "active".equalsIgnoreCase(m.getStatus());
+    }
+
+    /**
+     * The cached measurement the write path judges for {@code tagPath}: the Active one (this
+     * collector's if several have the name), else one in another status (this collector's
+     * if several); or null when the cache has none.
+     */
+    Measurement writeTarget(String tagPath, String collectorUUID) {
+        Measurement active = getMeasurementByName(tagPath);
+        return active != null ? active : inactiveByName.get(tagPath);
+    }
+
+    /**
+     * Why values for {@code tagPath} are not written to {@code target}, its measurement in
+     * the cache: null when they may be, when there is no target, or when the target is another
+     * collector's and this collector has not yet tried to create its own.
+     */
+    public WriteRefusal writeRefusal(String tagPath, Measurement target, String collectorUUID) {
+        WriteRefusal refusal = writeRefusal(target, collectorUUID);
+        if (refusal == WriteRefusal.OTHER_COLLECTOR && !hasTriedOwnCreation(tagPath, collectorUUID)) {
+            return null;
+        }
+        return refusal;
+    }
+
+    /** {@link #writeRefusal(String, Measurement, String)} for the cached target of {@code tagPath}. */
+    public WriteRefusal writeRefusal(String tagPath, String collectorUUID) {
+        return writeRefusal(tagPath, writeTarget(tagPath, collectorUUID), collectorUUID);
+    }
+
+    /**
+     * Whether this collector has tried to create its own measurement for {@code tagPath}: in
+     * this process, or before, as a measurement of its own with that name in another status
+     * (the Discovered duplicate such a try leaves) shows.
+     */
+    private boolean hasTriedOwnCreation(String tagPath, String collectorUUID) {
+        if (ownCreationTried.contains(tagPath)) {
+            return true;
+        }
+        Measurement inactive = inactiveByName.get(tagPath);
+        return inactive != null && isOwnedBy(inactive, collectorUUID);
+    }
+
+    /**
+     * What the cache says about writing {@code tagPath}'s values: the UUID to write them to,
+     * "" when they are refused, or null when the cache has no measurement with that name or
+     * this collector has yet to try creating its own.
+     */
+    String writeUUID(String tagPath, String collectorUUID) {
+        Measurement m = writeTarget(tagPath, collectorUUID);
+        if (m == null) {
+            return null;
+        }
+        if (writeRefusal(m, collectorUUID) == null) {
+            return m.getUuid();
+        }
+        return writeRefusal(tagPath, m, collectorUUID) != null ? "" : null;
+    }
+
+    /** Forget the create attempts of this process, for a new collector or new settings. */
+    public void clearWriteRefusals() {
+        ownCreationTried.clear();
+    }
+
+    /**
+     * Put {@code m} under its name, unless this collector's measurement already has that name.
+     * Names are unique per time-series database, not per organisation, so several collectors
+     * may have one; the write path must find this collector's.
+     */
+    private static void putPreferringOwn(Map<String, Measurement> byName, Measurement m, String collectorUUID) {
+        Measurement current = byName.get(m.getName());
+        if (current == null || !isOwnedBy(current, collectorUUID) || isOwnedBy(m, collectorUUID)) {
+            byName.put(m.getName(), m);
+        }
+    }
+
+    /**
+     * Remove a measurement from the cache by UUID. The next {@link #getOrCreateUUID} call for
+     * its tag path looks the measurement up in Factry first and only re-creates it if Factry
+     * no longer has it.
      */
     public void evictByUUID(String uuid) {
         uuidToMeasurement.remove(uuid);
@@ -465,11 +701,277 @@ public class MeasurementCache {
         if (properties == null || properties.isEmpty()) {
             return;
         }
-        pendingMetadata.merge(tagPath, new HashMap<>(properties), (existing, incoming) -> {
-            existing.putAll(incoming);
-            return existing;
-        });
+        // Copy on write, so a create or a settings sync reading the map never sees it change.
+        tagMetadata.merge(tagPath, Collections.unmodifiableMap(new HashMap<>(properties)),
+                (existing, incoming) -> {
+                    Map<String, String> merged = new HashMap<>(existing);
+                    merged.putAll(incoming);
+                    return Collections.unmodifiableMap(merged);
+                });
         logger.debug("Cached metadata for '{}': {}", tagPath, properties);
+    }
+
+    /** Ignition tag property that holds the tag's data type (e.g. "Float8"). */
+    static final String IGNITION_DATA_TYPE = "dataType";
+
+    /**
+     * Measurement setting that keeps the tag's Ignition data type. Settings are used because the
+     * gRPC read calls return them, while they leave the metadata map empty (Factry v8.2.3).
+     */
+    static final String IGNITION_DATA_TYPE_SETTING = "ignitionDataType";
+
+    /**
+     * Ignition tag property that holds the tag's History Deadband Style (an InterpolationMode
+     * name). Ignition sends it as metadata every time a tag's history is configured, at every
+     * start and on every change, even with Include Metadata off (AtomicHistoryActor).
+     */
+    static final String DEADBAND_STYLE = "historicalDeadbandStyle";
+
+    /**
+     * Measurement setting that keeps the tag's Deadband Style, so that another gateway, and this
+     * one before Ignition sends the metadata, can draw the tag as Ignition's own historians do.
+     */
+    static final String DEADBAND_STYLE_SETTING = "ignitionDeadbandStyle";
+
+    /** The metadata cached for a tag, or null. */
+    Map<String, String> tagMetadata(String tagPath) {
+        return tagMetadata.get(tagPath);
+    }
+
+    /**
+     * The Deadband Style to store for a tag: the concrete mode, as the SQL historian stores it
+     * (InterpolationMode.getConcreteMode), so that another gateway, which may not know the tag's
+     * data type, still holds an integer tag with Auto. Auto stays Auto when the type is unknown.
+     */
+    static String concreteStyle(String style, String ignitionDataType) {
+        if (style == null) {
+            return null;
+        }
+        try {
+            InterpolationMode mode = InterpolationMode.valueOf(style);
+            DataTypeClass typeClass = null;
+            if (ignitionDataType != null) {
+                // The element type for an array, as Ignition picks the style for one
+                // (AtomicHistoryActor.configure): Float8Array's own class is DataSet.
+                typeClass = DataType.valueOf(ignitionDataType).getComponentDataType().getTypeClass();
+            }
+            if (mode == InterpolationMode.Auto && typeClass == null) {
+                return style;
+            }
+            return mode.getConcreteMode(typeClass).name();
+        } catch (IllegalArgumentException e) {
+            return style;
+        }
+    }
+
+    /**
+     * The measurement settings the module keeps from a tag's metadata, setting name to value.
+     * Kept up to date on the measurement by {@link #syncTagSettings}; a new one is one line here.
+     */
+    static Map<String, String> derivedSettings(Map<String, String> metadata) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (metadata == null) {
+            return out;
+        }
+        String type = metadata.get(IGNITION_DATA_TYPE);
+        out.put(IGNITION_DATA_TYPE_SETTING, type);
+        out.put(DEADBAND_STYLE_SETTING, concreteStyle(metadata.get(DEADBAND_STYLE), type));
+        out.values().removeIf(Objects::isNull);
+        return out;
+    }
+
+    /** {@code settings} with the derived ones put over it. */
+    static Struct withDerived(Struct settings, Map<String, String> derived) {
+        Struct.Builder b = settings.toBuilder();
+        derived.forEach((name, value) -> b.putFields(name, Value.newBuilder().setStringValue(value).build()));
+        return b.build();
+    }
+
+    /** Most measurements in one MigrateSettings call. */
+    static final int MIGRATE_BATCH = 500;
+
+    /** Most MigrateSettings calls per {@link #syncTagSettings}. */
+    static final int MIGRATE_BATCHES_PER_RUN = 2;
+
+    /** Tags whose derived settings may differ from their own measurement's; see {@link #syncTagSettings}. */
+    private final Set<String> settingsPending = ConcurrentHashMap.newKeySet();
+
+    /** Runs one {@link #syncTagSettings} at a time. */
+    private final Object settingsLock = new Object();
+
+    /**
+     * The gRPC status codes of failed MigrateSettings calls already logged: once per code per
+     * profile, since a proxy in front of Factry may refuse the call on purpose.
+     */
+    private final Set<io.grpc.Status.Code> migrateFailuresLogged = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Set once Factry refuses MigrateSettings for good (PermissionDenied: a proxy that refuses it
+     * on purpose; Unimplemented: a Factry without it). No more calls until the profile restarts.
+     */
+    private volatile String migrateRefused;
+
+    /**
+     * Null until GetInfo answered; then "" when this Factry's version was checked live with
+     * MigrateSettings (v8.2.3 to v8.3.x), else why the module does not call it.
+     */
+    private volatile String versionRefusal;
+
+    /** Logged once: GetInfo failed. */
+    private volatile boolean versionReadFailureLogged;
+
+    /** The unchecked version last logged, so a version is logged once. */
+    private volatile String versionRefusalLogged;
+
+    /**
+     * Marks tags whose metadata was just stored: their derived settings are compared with their
+     * measurement's, and sent if they differ, by the next {@link #syncTagSettings}. Called on the
+     * store-and-forward thread, so it asks Factry nothing.
+     */
+    void markSettingsPending(Collection<String> tagPaths) {
+        settingsPending.addAll(tagPaths);
+    }
+
+    /**
+     * The Active measurement of this collector with the name {@code tagPath}, whose settings
+     * {@link #syncTagSettings} keeps up to date; null when the cache has none.
+     */
+    Measurement settingsTarget(String tagPath, String collectorUUID) {
+        Measurement m = getMeasurementByName(tagPath);
+        return m != null && collectorUUID != null && collectorUUID.equalsIgnoreCase(m.getCollectorUUID()) ? m : null;
+    }
+
+    /**
+     * Keeps the settings the module derives from the pending tags' metadata
+     * ({@link #derivedSettings}) up to date on the measurement this collector writes each tag
+     * to, with MigrateSettings, in calls of at most {@link #MIGRATE_BATCH}. Runs from the
+     * scheduler right after the cache refresh, until each tag's settings are stored: Ignition
+     * sends the metadata at every start and on every change of a tag's history configuration.
+     *
+     * <p>MigrateSettings replaces each measurement's whole settings Struct, so each entry is the
+     * cached copy, just refreshed, plus the derived settings: other settings are kept. Only the
+     * Active measurements the cache holds are sent; a tag without one is dropped (a measurement
+     * still to be created gets the settings at creation). Another collector's measurement is
+     * never changed. A failure changes nothing. After PermissionDenied or Unimplemented, or with
+     * a Factry version not checked live, no more calls are made until the profile restarts
+     * (logged once at INFO); any other failure is logged once per status code and tried again at
+     * the next run.
+     */
+    void syncTagSettings(FactryGrpcClient grpcClient) {
+        synchronized (settingsLock) {
+            String collectorUUID = grpcClient.getCollectorUUID();
+            // Not loaded: settingsTarget knows no measurement yet, and the pending tags would be dropped.
+            if (settingsPending.isEmpty() || migrateRefused != null || !loaded
+                    || collectorUUID == null || collectorUUID.isEmpty() || !migrationSupported(grpcClient)) {
+                return;
+            }
+            // Measurement UUID to the settings to send and the tags they come from.
+            Map<String, Struct> settingsByUuid = new LinkedHashMap<>();
+            Map<String, Map<String, String>> derivedByUuid = new HashMap<>();
+            Map<String, List<String>> pathsByUuid = new HashMap<>();
+            for (String path : List.copyOf(settingsPending)) {
+                Map<String, String> derived = derivedSettings(tagMetadata.get(path));
+                Measurement m = derived.isEmpty() ? null : settingsTarget(path, collectorUUID);
+                Struct settings = m == null ? null : withDerived(m.getSettings(), derived);
+                if (m == null || settings.equals(m.getSettings())) {
+                    // Nothing to send.
+                    settingsPending.remove(path);
+                    continue;
+                }
+                settingsByUuid.put(m.getUuid(), settings);
+                derivedByUuid.put(m.getUuid(), derived);
+                pathsByUuid.computeIfAbsent(m.getUuid(), u -> new ArrayList<>()).add(path);
+            }
+            List<String> uuids = new ArrayList<>(settingsByUuid.keySet());
+            // A few batches per run: the scheduler thread also refreshes the cache. The rest stay
+            // pending for the next run.
+            int end = Math.min(uuids.size(), MIGRATE_BATCHES_PER_RUN * MIGRATE_BATCH);
+            for (int from = 0; from < end; from += MIGRATE_BATCH) {
+                List<String> batch = uuids.subList(from, Math.min(end, from + MIGRATE_BATCH));
+                List<MigrateMeasurementSettings> request = new ArrayList<>();
+                for (String uuid : batch) {
+                    request.add(MigrateMeasurementSettings.newBuilder()
+                            .setMeasurementUUID(uuid).setSettings(settingsByUuid.get(uuid)).build());
+                }
+                try {
+                    grpcClient.migrateMeasurementSettings(request);
+                } catch (RuntimeException e) {
+                    io.grpc.Status.Code code = io.grpc.Status.fromThrowable(e).getCode();
+                    if (code == io.grpc.Status.Code.PERMISSION_DENIED || code == io.grpc.Status.Code.UNIMPLEMENTED) {
+                        migrateRefused = e.getMessage();
+                        logger.info("Factry refuses to store the measurement settings derived from the tags ({});"
+                                + " not tried again until the profile restarts.", e.getMessage());
+                    } else if (migrateFailuresLogged.add(code)) {
+                        logger.info("Factry did not store the settings of {} measurement(s) ({}); tried again"
+                                + " later. Logged once per answer.", request.size(), e.getMessage());
+                    }
+                    return;
+                }
+                for (String uuid : batch) {
+                    // Into the cached copy, so the same metadata again sends nothing.
+                    Struct settings = settingsByUuid.get(uuid);
+                    uuidToMeasurement.computeIfPresent(uuid, (k, cur) -> cur.toBuilder().setSettings(settings).build());
+                    for (String path : pathsByUuid.get(uuid)) {
+                        // Unless new metadata came in during the call.
+                        if (derivedByUuid.get(uuid).equals(derivedSettings(tagMetadata.get(path)))) {
+                            settingsPending.remove(path);
+                        }
+                    }
+                }
+                logger.debug("Stored the derived settings of {} measurement(s)", batch.size());
+            }
+        }
+    }
+
+    /**
+     * Whether this Factry's version is one MigrateSettings was checked live on (v8.2.3 to v8.3.x):
+     * the call also replaces the collector's own settings, and an unchecked version may do more.
+     */
+    private boolean migrationSupported(FactryGrpcClient grpcClient) {
+        // One read: forgetFactryVersion() may null the field from another thread meanwhile.
+        String refusal = versionRefusal;
+        if (refusal == null) {
+            String version;
+            try {
+                version = grpcClient.getInfo().getVersion();
+            } catch (RuntimeException e) {
+                if (!versionReadFailureLogged) {
+                    versionReadFailureLogged = true;
+                    logger.info("Could not read Factry's version ({}), so the settings derived from the tags are not"
+                            + " stored yet; asked again at every run. Logged once.", e.getMessage());
+                }
+                return false;
+            }
+            refusal = checkedVersion(version) ? "" : version;
+            versionRefusal = refusal;
+            if (!refusal.isEmpty() && !version.equals(versionRefusalLogged)) {
+                versionRefusalLogged = version;
+                logger.info("Factry {} is not a version MigrateSettings was checked on (v8.2.3 to v8.3.x), so the"
+                        + " settings derived from the tags are not stored on existing measurements.", version);
+            }
+        }
+        return refusal.isEmpty();
+    }
+
+    /**
+     * Forgets Factry's version, to read it again at the next {@link #syncTagSettings}: after a
+     * failed connection check or a reconnect, Factry may have been upgraded underneath.
+     */
+    void forgetFactryVersion() {
+        versionRefusal = null;
+    }
+
+    /** True for v8.2.3 and later v8.2 versions, and every v8.3 version. */
+    static boolean checkedVersion(String version) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^v?(\\d+)\\.(\\d+)\\.(\\d+)").matcher(
+                version == null ? "" : version.trim());
+        if (!m.find()) {
+            return false;
+        }
+        int major = Integer.parseInt(m.group(1));
+        int minor = Integer.parseInt(m.group(2));
+        int patch = Integer.parseInt(m.group(3));
+        return major == 8 && (minor == 3 || (minor == 2 && patch >= 3));
     }
 
     /** Factry derives EngineeringSpecs from a nested "Config" attribute group with these keys. */
@@ -508,6 +1010,13 @@ public class MeasurementCache {
 
         if (metadata == null || metadata.isEmpty()) {
             return builder.build();
+        }
+
+        // The tag's data type and Deadband Style go to the settings, which the gRPC read calls
+        // return.
+        Struct settings = withDerived(Struct.getDefaultInstance(), derivedSettings(metadata));
+        if (settings.getFieldsCount() > 0) {
+            builder.setSettings(settings);
         }
 
         Struct.Builder config = Struct.newBuilder();
