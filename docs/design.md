@@ -475,7 +475,7 @@ FactryStorageEngine.doStoreAtomic(points)
 
 **Explicitly out of scope:**
 - **Annotations** — not supported by the Factry platform
-- **History renaming** — not supported by the Factry platform
+- **History renaming** — not supported by the Factry platform. Renaming or moving a tag starts a new measurement. Ignition tells the module only that the old path was retired: store and forward drops the new path (`TagHistoryStorageEngineBridge.processSourceChanges`). Factry Historian has no call to rename a collector's measurement. The old history stays in the old measurement, under the old path, so it can still be charted next to the new one. Ignition's SQL Historian splits history the same way.
 - **Extended scripting** (e.g. `system.factry.queryEvents`) — deferred until customer demand exists
 
 **Store metadata is a no-op:** `FactryStorageEngine.doStoreMetadata()` accepts the call and returns success, but does not forward metadata to Factry. Metadata (engineering units, limits, etc.) is managed on the Factry platform directly, not pushed from Ignition.
