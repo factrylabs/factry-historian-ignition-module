@@ -1,16 +1,24 @@
 name: CI/CD pipeline
 run-name: Test, Build and Release by ${{ github.actor }}
 
+# Branch pushes test and build. Pushing a version tag (0.2.0 or v0.2.0) on main also publishes a GitHub release.
 on:
   push:
     branches:
       - feature/**
       - hotfix/**
-      - develop
       - main
+    tags:
+      - '[0-9]*.[0-9]*.[0-9]*'
+      - 'v[0-9]*.[0-9]*.[0-9]*'
     paths-ignore:
       - 'docs/**'
       - '*.md'
+
+# A newer push to the same branch cancels the older run. Tag runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
   test:
@@ -23,6 +31,9 @@ jobs:
     secrets: inherit
 
   release:
+    if: github.ref_type == 'tag'
     needs: build
     uses: ./.github/workflows/release.yaml
+    with:
+      version: ${{ needs.build.outputs.version }}
     secrets: inherit
