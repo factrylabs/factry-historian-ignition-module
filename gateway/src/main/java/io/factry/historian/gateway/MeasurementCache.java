@@ -181,25 +181,23 @@ public class MeasurementCache {
                     freshAssets.put(a.getUuid(), a);
                     assetUUIDs.add(a.getUuid());
                 }
-                assetNameToUUID = new ConcurrentHashMap<>(freshAssetNames);
-                uuidToAsset = new ConcurrentHashMap<>(freshAssets);
 
-                // Fetch properties for all assets
+                // Fetch properties for all assets. A failure (or time-out) here skips the swap
+                // below, so asset browse keeps the previous assets and properties instead of
+                // showing assets without properties until the next refresh succeeds.
                 Map<String, List<AssetProperty>> freshProps = new HashMap<>();
                 if (!assetUUIDs.isEmpty()) {
-                    try {
-                        GetAssetPropertiesRequest propReq = GetAssetPropertiesRequest.newBuilder()
-                                .addAllAssetUUIDs(assetUUIDs)
-                                .setRecursive(true)
-                                .build();
-                        AssetProperties propsResponse = grpcClient.getAssetProperties(propReq);
-                        for (AssetProperty prop : propsResponse.getAssetPropertiesList()) {
-                            freshProps.computeIfAbsent(prop.getAssetUUID(), k -> new ArrayList<>()).add(prop);
-                        }
-                    } catch (Exception pe) {
-                        logger.error("Failed to refresh asset properties cache", pe);
+                    GetAssetPropertiesRequest propReq = GetAssetPropertiesRequest.newBuilder()
+                            .addAllAssetUUIDs(assetUUIDs)
+                            .setRecursive(true)
+                            .build();
+                    AssetProperties propsResponse = grpcClient.getAssetProperties(propReq);
+                    for (AssetProperty prop : propsResponse.getAssetPropertiesList()) {
+                        freshProps.computeIfAbsent(prop.getAssetUUID(), k -> new ArrayList<>()).add(prop);
                     }
                 }
+                assetNameToUUID = new ConcurrentHashMap<>(freshAssetNames);
+                uuidToAsset = new ConcurrentHashMap<>(freshAssets);
                 assetProperties = new ConcurrentHashMap<>(freshProps);
 
                 logger.debug("Asset cache refreshed, {} assets, {} properties",
@@ -713,6 +711,11 @@ public class MeasurementCache {
         logger.debug("Cached metadata for '{}': {}", tagPath, properties);
     }
 
+    /** Drop the cached metadata of a tag that Ignition retired or renamed. */
+    public void forgetMetadata(String tagPath) {
+        tagMetadata.remove(tagPath);
+    }
+
     /** Ignition tag property that holds the tag's data type (e.g. "Float8"). */
     static final String IGNITION_DATA_TYPE = "dataType";
 
@@ -997,9 +1000,11 @@ public class MeasurementCache {
      * numeric ones as numbers. LimitLo and LimitHi have no plain Ignition tag property equivalent
      * (those values live in alarm setpoints) and stay unset.
      *
-     * Every other property goes to the metadata map, which stays the channel for arbitrary extras:
-     * it is the only one that round-trips back on read, since the read-side Measurement proto has
-     * no 'attributes' field. On read, Config-derived engineeringSpecs wins over the metadata map.
+     * Every other property goes to the metadata map, which stays the channel for arbitrary extras.
+     * Factry stores it and returns it over REST, but on Factry Historian v8.2.3 and v8.2.4 the gRPC
+     * read calls (GetMeasurements, GetMeasurementsByFilter) leave Measurement.metadata empty, so
+     * these extras do not come back to Ignition. The read side still merges the map in case Factry
+     * starts returning it; Config-derived engineeringSpecs wins over it.
      */
     static CreateMeasurement buildCreateMeasurement(String tagPath, String dataType,
                                                     Map<String, String> metadata) {
