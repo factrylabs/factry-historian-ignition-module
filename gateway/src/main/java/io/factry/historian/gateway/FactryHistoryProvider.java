@@ -110,6 +110,17 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         this(context, historianName, new FactryHistorianSettings());
     }
 
+    /** What this collector tells Factry when it registers. */
+    static io.factry.historian.proto.RegisterCollectorSchema collectorRegistration() {
+        return io.factry.historian.proto.RegisterCollectorSchema.newBuilder()
+                .setCollectorType("ignition")
+                .setBuildVersion(FactryHistorianModule.MODULE_VERSION)
+                .setBuildOs(System.getProperty("os.name", "unknown"))
+                .setBuildArch(System.getProperty("os.arch", "unknown"))
+                .setMeasurementSettingsSchema(MeasurementSettingsSchema.build())
+                .build();
+    }
+
     @Override
     protected void onStartup() throws Exception {
         logger.info("Factry Historian - Starting Up");
@@ -187,10 +198,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         scheduledExecutor.scheduleWithFixedDelay(
                 this::sendHealthUpdate, 0, 30, TimeUnit.SECONDS);
 
-        // Check the connection and pause or resume the S&F sink on a schedule. getStatus() is
-        // only called when someone opens the gateway UI, so it cannot be what resumes forwarding.
-        scheduledExecutor.scheduleWithFixedDelay(
-                this::checkConnection, STATUS_CHECK_MS, STATUS_CHECK_MS, TimeUnit.MILLISECONDS);
+        scheduleConnectionCheck(scheduledExecutor, STATUS_CHECK_MS);
 
         // Prime the status cache now that the connection has just been exercised
         // (registerCollector + cache refresh above), so the gateway UI shows the
@@ -418,13 +426,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     /** Register this collector with Factry so it shows as Active and Collecting. */
     private void registerCollector() {
         try {
-            var schema = io.factry.historian.proto.RegisterCollectorSchema.newBuilder()
-                    .setCollectorType("ignition")
-                    .setBuildVersion(FactryHistorianModule.MODULE_VERSION)
-                    .setBuildOs(System.getProperty("os.name", "unknown"))
-                    .setBuildArch(System.getProperty("os.arch", "unknown"))
-                    .build();
-            var collector = grpcClient.registerCollector(schema);
+            var collector = grpcClient.registerCollector(collectorRegistration());
             logger.info("Collector registered with Factry: uuid={}, type={}, status={}",
                     collector.getUuid(), collector.getType(), collector.getStatus());
 
@@ -671,6 +673,20 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         } catch (Exception e) {
             logger.warn("Failed to refresh measurement cache: " + e.getMessage());
         }
+    }
+
+    /**
+     * Checks the connection every {@code periodMs} and pauses or resumes the S&F sink to match.
+     * getStatus() is only called when someone opens the gateway UI, so it cannot be what resumes
+     * forwarding. Package-private so a test can run the check without Ignition's store and forward.
+     */
+    void scheduleConnectionCheck(ScheduledExecutorService executor, long periodMs) {
+        executor.scheduleWithFixedDelay(this::checkConnection, periodMs, periodMs, TimeUnit.MILLISECONDS);
+    }
+
+    /** Sets the S&F sink the connection check pauses and resumes; onStartup creates the real one. */
+    void useSink(TagHistoryDataSinkBridge sink) {
+        this.dataSinkBridge = sink;
     }
 
     @Override
