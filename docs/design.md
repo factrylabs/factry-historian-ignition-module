@@ -133,18 +133,20 @@ The single point of contact with Factry. Wraps a gRPC `ManagedChannel` and expos
 | `createMeasurements(CreateMeasurementsRequest)` | `CreateMeasurements` | Auto-onboard new measurements |
 | `queryTimeseries(QueryTimeseriesRequest)` | `QueryTimeseries` | Read raw or aggregated data |
 | `getAssets()` | `GetAssets` | List all assets |
-| `testConnection()` | `GetMeasurements` (lightweight) | Connection health check |
+| `testConnection()` | `GetCollector` (5 s deadline) | Connection and token check; not `GetMeasurements`, which is too slow on large sites |
 
 **Key design points:**
 - **TLS**: on unless **Plain Text (No TLS)** is on; also with it on when the token's `use-self-signed-certificate` claim is true, as Factry's own collectors do, or with Skip TLS Verification or a Custom CA. Plain text logs a WARN that the token is sent unencrypted. The checkbox is "Plain Text", off by default, because Ignition's create form shows no defaults. An older profile's "Use TLS" off becomes Plain Text on when it loads
 - **Certificate check**, in order: Skip TLS Verification (none); a Custom CA (system CAs plus that CA, against the host); with the token's claim, `FactryOrSystemTrustManager` (system CAs against the host, or Factry's root CA, bundled as `factry-historian-ca.crt`, with the name `historian.factry.local`); otherwise the system CAs against the host. The real host is sent as SNI and `:authority`
 - **Factry's built-in certificate**: its private key is in every copy of Factry, so the check proves "a Factry with the built-in certificate", not "your Factry": anyone who can redirect the traffic can present it and get the token. For real verification give Factry (or a proxy in front of it) its own certificate and paste its CA
 - **Token stays out of the log**: Netty's frame logger `io.grpc.netty.shaded.io.grpc.netty.NettyClientHandler` writes every header at DEBUG, the token included. The client gives it its own INFO level before every call, so DEBUG on `io.grpc`, root or any level between does not reach it, also after a logback reload. That is why the Logs page shows INFO on this logger. Never set that exact logger to DEBUG on a production gateway.
+- **Frame logger side effects**: the logger is shared, so every module that bundles grpc-netty-shaded loses its frame DEBUG too, and the INFO level stays after this module is uninstalled, until logback reloads its configuration or the gateway restarts.
 - **Connection tracking**: `connected` flag set to `false` on `createPoints()` failure, checked by `StorageEngine.isEngineUnavailable()` so S&F can buffer without hitting the network
-- **Write deadline**: 3-second timeout on writes (configurable via `ModuleProperties`)
+- **Deadlines**: every call has one, so a Factry that never answers cannot hang the module: 3 s for writes, 120 s for history queries, each cache refresh page and the asset fetches, 10 s for the other calls (configurable via `ModuleProperties`). The connection test has a fixed 5 s
 - **Auth headers**: every call includes `collectoruuid` + `authorization: Bearer <token>` metadata
-- **Read/write lock**: prevents race conditions during `reconfigure()` — old channel is shut down and replaced atomically
+- **Read/write lock**: prevents race conditions during `reconfigure()` — old channel is shut down and replaced atomically. `reconfigure()` and `shutdown()` wait at most 3 s for running calls, then cancel them
 - **Reconfiguration**: `handleSettingsChange()` calls `reconfigure()` to swap the channel without restarting the module
+- **Dead connections**: no keepalive pings, because Factry closes a connection that pings without a call running (`too_many_pings`). When `testConnection()` times out, the channel drops its connection with `enterIdle()` so the next call opens a new one
 
 ### `MeasurementCache.java`
 
@@ -267,6 +269,9 @@ Loads tuning values from `factry-historian.properties` (bundled in the .modl). T
 | `grpc.write.deadline.seconds` | 3 | Timeout on `createPoints()` calls |
 | `status.cache.ms` | 30000 | How often the connection check runs; it pauses S&F while Factry is unreachable and resumes it when it is back |
 | `measurement.cache.refresh.seconds` | 30 | How often to reload measurements from Factry |
+| `grpc.read.deadline.seconds` | 120 | Timeout on history queries, on each page of the measurement cache refresh, and on the asset and asset property fetches |
+| `grpc.call.deadline.seconds` | 10 | Timeout on the other calls: GetMeasurements, collectors, collector registration, health, collector state |
+| `grpc.shutdown.grace.seconds` | 3 | How long a settings save or shutdown waits for running calls before it cancels them |
 
 ---
 
@@ -291,7 +296,7 @@ Steps 2 to 7 live in `PointWriter`, which the engine calls; it uses no Ignition 
 
 **`isEngineUnavailable()`** — returns `true` when the gRPC connection is down. This is how S&F knows to buffer instead of attempting writes.
 
-**`doStoreMetadata()`**: caches each tag's metadata in `MeasurementCache`; it asks Factry nothing by itself. Metadata without a Deadband Style counts as Auto: with Include Metadata on, Ignition can leave a style at its default out. When the module creates a measurement for the tag, its description, engineering units and limits (the `Config` attributes) and the settings `ignitionDataType` (the tag's Ignition data type) and `ignitionDeadbandStyle` (its History Deadband Style, stored as the concrete mode as the SQL historian does: Auto becomes Analog_Compressed for a Float and Discrete otherwise) come from this cache. The cache keeps the metadata after the create.
+**`doStoreMetadata()`**: caches each tag's metadata in `MeasurementCache`; it asks Factry nothing by itself. Metadata without a Deadband Style counts as Auto: with Include Metadata on, Ignition can leave a style at its default out. When the module creates a measurement for the tag, its description, engineering units and limits (the `Config` attributes) and the settings `ignitionDataType` (the tag's Ignition data type) and `ignitionDeadbandStyle` (its History Deadband Style, stored as the concrete mode as the SQL historian does: Auto becomes Analog_Compressed for a Float and Discrete otherwise) come from this cache. The cache keeps the metadata after the create, until `applySourceChanges()` drops it for a tag that Ignition retired or renamed; measurements in Factry are left alone.
 
 **`doStoreSourceChange()`** — no-op.
 
@@ -313,7 +318,8 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 
 | Ignition | Factry |
 |----------|--------|
-| Average, SimpleAverage | `mean` |
+| Average | `twa` with fill `previous`, Good samples only (see below) |
+| SimpleAverage | `mean` |
 | Minimum | `min` |
 | Maximum | `max` |
 | Sum | `sum` |
@@ -322,7 +328,15 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 | Range | `spread` |
 | Variance | `variance` |
 | StdDev | `stddev` |
-| MinMax | queries `min` and `max` separately, emits pairs |
+| MinMax | queries `min` and `max` separately, a pair per bucket |
+
+**Average** is time-weighted, as Ignition's own: each value counts until the next sample, also a value from before the range. Factry's `twa` is only right with fill `previous`. It refuses group by, so a tag filter keeps the samples with status exactly `Good`: Bad values stay out, but the last Good value is held through Bad time, and Good sub-statuses are left out. The range stops at now. Every bucket gets a point: the buckets before the first Good sample and after now get a Bad point without a value. Boolean and String tags keep `mean`, as `twa` refuses them. One request per pen.
+
+**Other aggregates (`BucketFill`)**: every aggregate except Count gives every bucket a point. Ignition fills a bucket without a point with a neighbouring value marked Good, so a Bad stretch, the time before the first sample and the empty buckets of a tag stored on change read a value that was never there (Good 7 at 10:00:05 and 8 at 10:00:45, LastValue in 10 s buckets, read `7, 8, 8, 8, 8, 8` instead of `7, 7, 7, 7, 8, 8`).
+- Good samples in the bucket: Factry's aggregate over those samples, grouped by status with only the Good series kept. Several Good statuses in one bucket (`Good`, `GoodLocalOverride`; only data from other collectors has them) give one point: the smallest minimum, the largest maximum, the summed sum, the latest LastValue. SimpleAverage, Range, Variance and StdDev cannot be combined from per-status values, so such a bucket is marked Uncertain.
+- No samples, and the status held from before is Good: the value held, as Ignition's own aggregates take the value at the block start. Range is 0 there; Sum, Variance and StdDev have no value (Bad).
+- Otherwise (only Bad or Uncertain samples, a status held that is not Good, before the first sample, and from now on): a Bad point without a value, not NaN, which the Power Chart's strict JSON refuses.
+- Requests per pen: Factry's `last` per status says which statuses each bucket holds and the value held after it, plus the aggregate per status (two for MinMax, none for LastValue), so 2 or 3 instead of 1. The last sample before a bucket is read when the range starts with empty buckets, after a bucket holding several statuses when an empty bucket follows, and for LastValue in a bucket with several Good statuses: at most 10 such reads per pen. Past that such an empty bucket is Bad.
 
 - Time window → Go duration conversion (e.g., `TimeWindow(2h30m)` → `"2h30m0s"`)
 
@@ -377,18 +391,18 @@ Extends `AbstractHistorian<FactryHistorianSettings>`. The orchestrator that ties
 
 **Startup sequence (`onStartup()`)**:
 1. Refresh measurement cache from Factry
-2. If S&F engine configured:
+2. Store and forward (always on; `ensureStoreAndForwardEngine()` creates the engine if it is missing):
    - Create `TagHistoryDataSinkBridge` (wraps StorageEngine for S&F)
    - Register sink with S&F manager
    - Force-initialize sink via reflection (workaround for Ignition 8.3.x issue where late-registered sinks stay stuck in "Storage Only")
    - Create `TagHistoryStorageEngineBridge` (routes writes through S&F instead of direct)
-3. Start scheduled executor with 3 recurring tasks:
-   - Metrics logging (every 30s)
-   - Measurement cache refresh (every 30s)
+3. Start scheduled executor with recurring tasks:
+   - Health update to Factry (every 30s): `Collecting`
+   - Measurement cache refresh (every `measurement.cache.refresh.seconds`, 30 s by default)
    - Quarantine retry (every 30s, S&F only)
    - Connection check (every 30s): pauses the S&F sink while Factry is unreachable, resumes it when it is back
 
-**`getStorageEngine()`** — returns S&F bridge if configured, otherwise the direct storage engine
+**`getStorageEngine()`** — returns the S&F bridge; the direct storage engine only if startup failed before the bridge was created
 
 **`getStatus()`** — from `WriteHealth`, fed by the scheduled connection check and by every write: Errored when the last check failed, with the reason (Factry unreachable, the token refused, or the collector deleted) and Factry's own text in the details, logged once per reason and once on recovery; also when every write failed for at least 30 s while the check passes (refused, for example `INTERNAL` while Factry's InfluxDB is down, or timed out), until a write is stored again. Store and forward keeps the data as before. The log has one WARN per answer from Factry, one when the status turns Errored, a summary about every 5 minutes and the totals on recovery, each naming the profile; while writes fail, the quarantine retry logs at DEBUG.
 
@@ -416,12 +430,7 @@ Thread-safe counters using `AtomicLong`. Tracks:
 | Raw query ops / rows / elapsed ms | Raw read performance |
 | Agg query ops / rows / elapsed ms | Aggregated read performance |
 
-`logSummary()` — writes a single-line summary every 30 seconds:
-```
-Metrics | store: 5 ops, 120 pts (4.0 pts/s), 450 ms total, 0 errors | raw query: ...
-```
-
-`recordStore()`, `recordRawQuery()`, `recordAggQuery()` — called by the engines after each operation.
+`recordStore()`, `recordRawQuery()` and `recordAggregatedQuery()` are called by the engines after each operation. Nothing reads the counters outside the tests: no code logs them and they are not in the gateway's metric registry. The Historians and Store and Forward pages already show most of what they count.
 
 ---
 
@@ -433,7 +442,7 @@ Metrics | store: 5 ops, 120 pts (4.0 pts/s), 450 ms total, 0 errors | raw query:
 |------|-------|
 | `TagPathUtilTest.java` | Path conversion: stored ↔ display, QualifiedPath parsing, folder handling, edge cases |
 | `FactryHistorianSettingsTest.java` | JWT parsing, token defaults, validation |
-| `HistorianMetricsTest.java` | Counter increments, summary formatting |
+| `HistorianMetricsTest.java` | Counter increments |
 
 Run with `./gradlew test`.
 
@@ -488,7 +497,7 @@ FactryStorageEngine.doStoreAtomic(points)
 
 **Explicitly out of scope:**
 - **Annotations** — not supported by the Factry platform
-- **History renaming** — not supported by the Factry platform
+- **History renaming** — not supported by the Factry platform. Renaming or moving a tag starts a new measurement. Ignition tells the module only that the old path was retired: store and forward drops the new path (`TagHistoryStorageEngineBridge.processSourceChanges`). Factry Historian has no call to rename a collector's measurement. The old history stays in the old measurement, under the old path, so it can still be charted next to the new one. Ignition's SQL Historian splits history the same way.
 - **Extended scripting** (e.g. `system.factry.queryEvents`) — deferred until customer demand exists
 
 **Metadata only seeds new measurements:** `FactryStorageEngine.doStoreMetadata()` caches the tag metadata, and it is applied when the module creates a measurement (description, engineering units and limits, `ignitionDataType` and `ignitionDeadbandStyle` settings). Later changes to a tag's metadata in Ignition are not pushed to an existing measurement; edit those on the Factry platform.
