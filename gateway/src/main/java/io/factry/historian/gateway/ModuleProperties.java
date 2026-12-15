@@ -65,7 +65,7 @@ public final class ModuleProperties {
     }
 
     public static long getReadDeadlineSeconds() {
-        return getLong("grpc.read.deadline.seconds", 30);
+        return getLong("grpc.read.deadline.seconds", 120);
     }
 
     public static long getCallDeadlineSeconds() {
