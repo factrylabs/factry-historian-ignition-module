@@ -102,9 +102,15 @@ public class FactryStorageEngine extends AbstractStorageEngine {
 
     @Override
     protected StorageResult<SourceChangePoint> applySourceChanges(List<SourceChangePoint> changes) {
-        // Measurement lifecycle is managed by the Factry platform, not by this collector.
-        // No retirement action needed — just acknowledge the changes.
-        logger.debug("applySourceChanges called with " + changes.size() + " changes (no-op for Factry)");
+        // Measurement lifecycle is managed by the Factry platform, not by this collector. Only the
+        // cached metadata of retired or renamed tags is dropped, so the cache does not grow with them.
+        logger.debug("applySourceChanges called with " + changes.size() + " changes");
+        for (SourceChangePoint change : changes) {
+            // A retirement has no new source; a rename has a different one.
+            if (change.oldSource() != null && !change.oldSource().equals(change.newSource())) {
+                measurementCache.forgetMetadata(TagPathUtil.storagePathToStoredPath(change.oldSource().toString()));
+            }
+        }
         return StorageResult.success(changes);
     }
 
@@ -117,7 +123,7 @@ public class FactryStorageEngine extends AbstractStorageEngine {
         // then silently drops the points (failure has no error, so no DataStorageException is thrown).
         //
         // Buffering during downtime is handled by toggling the S&F sink's accepting state
-        // in FactryHistoryProvider.getStatus(). When the sink is not accepting, S&F keeps
+        // in FactryHistoryProvider.refreshConnectionStatus(). When the sink is not accepting, S&F keeps
         // points in pending without attempting to forward them.
         //
         // Verified by decompiling AbstractStorageEngine and TagHistoryDataSinkBridge
