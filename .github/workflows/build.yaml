@@ -14,14 +14,36 @@ on:
         required: true
       SIGNING_CERT_PASSWORD:
         required: true
+    outputs:
+      version:
+        description: Module version, from the tag on tag pushes, 0.0.0 otherwise
+        value: ${{ jobs.build.outputs.version }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Determine version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION=0.0.0
+          if [ "$REF_TYPE" = tag ]; then
+            VERSION="${REF_NAME#v}"
+            if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag $REF_NAME is not a version like 0.2.0 or v0.2.0"
+              exit 1
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -38,6 +60,7 @@ jobs:
       - name: Build signed Ignition module
         run: |
           ./gradlew clean build \
+            -PreleaseVersion=${{ steps.version.outputs.version }} \
             -Pignition.signing.keystoreFile=certificates/keystore.jks \
             -Pignition.signing.keystorePassword=${{ secrets.SIGNING_KEYSTORE_PASSWORD }} \
             -Pignition.signing.certAlias=${{ secrets.SIGNING_CERT_ALIAS }} \

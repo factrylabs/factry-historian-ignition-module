@@ -33,7 +33,6 @@ import com.inductiveautomation.ignition.common.config.PropertySet;
 import com.inductiveautomation.ignition.common.model.values.QualityCode;
 import com.inductiveautomation.ignition.common.sqltags.history.AggregationMode;
 import com.inductiveautomation.ignition.common.sqltags.model.types.DataType;
-import com.inductiveautomation.ignition.common.tags.config.properties.TagHistoryProps;
 import com.inductiveautomation.ignition.common.util.LoggerEx;
 import com.inductiveautomation.ignition.gateway.model.GatewayContext;
 
@@ -732,11 +731,12 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             }
         }
 
-        // Properties stored via storeMetadata that Factry has no engineering spec for round-trip
-        // through the measurement's metadata map. Surface any that weren't already provided above:
-        // the Config-derived engineeringSpecs wins for engUnit/engLow/engHigh. (The read-side
-        // Measurement proto has no 'description'/'attributes' fields, so the metadata map is the
-        // only channel that round-trips arbitrary storeMetadata values.)
+        // Properties stored via storeMetadata that Factry has no engineering spec for are written to
+        // the measurement's metadata map. Surface any that weren't already provided above: the
+        // Config-derived engineeringSpecs wins for engUnit/engLow/engHigh. Factry Historian v8.2.3
+        // and v8.2.4 leave the metadata map empty on the gRPC read calls, so today this loop finds
+        // nothing; it is kept for when Factry returns the map. (The read-side Measurement proto has
+        // no 'description'/'attributes' fields, so there is no other channel for these values.)
         Set<String> existing = new HashSet<>();
         for (var pv : ps) {
             existing.add(pv.getProperty().getName());
@@ -847,7 +847,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                 at[i] = b + (Math.min(b + periodMs, endMs) - b) / 2;
                 empty[i] = column[i] != null && !withSamples.contains(b);
             }
-            fillLinear(uuid, at, empty, startMs, rangeEndMs, periodMs, null, new Object[][]{column});
+            fillLinearAverage(uuid, at, empty, startMs, rangeEndMs, periodMs, null, column);
         }
         int count = 0;
         for (int i = 0; i < column.length; i++) {
@@ -1187,19 +1187,9 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         long from = startMs + Math.max(0, firstRun[0] - 1) * periodMs;
         long lastEnd = Math.min(startMs + (lastRun[1] + 1) * periodMs, endMs);
         long to = Math.min(lastEnd + periodMs, endMs);
-        List<BucketFill.Sample> samples = new ArrayList<>();
-        if (to > from) {
-            QueryTimeseriesResponse reply = grpcClient.queryTimeseries(withRange(QueryTimeseriesRequest.newBuilder()
-                    .addMeasurementUUIDs(uuid).addGroupBy("status").setLimit(linearRawLimit), from, to).build());
-            for (Series series : reply.getSeriesList()) {
-                if (series.getDataPointsCount() >= linearRawLimit) {
-                    return null;
-                }
-                boolean isGood = isGoodStatus(seriesStatus(series));
-                for (SeriesPoint pt : series.getDataPointsList()) {
-                    samples.add(new BucketFill.Sample(pt.getTimestamp(), protoValueToJava(pt.getValue()), isGood));
-                }
-            }
+        List<BucketFill.Sample> samples = to > from ? rawSamples(uuid, from, to) : new ArrayList<>();
+        if (samples == null) {
+            return null;
         }
         if (firstRun[0] == 0) {
             samples.addAll(before != null ? before : samplesBefore(uuid, startMs));
@@ -1272,6 +1262,137 @@ public class FactryQueryEngine extends AbstractQueryEngine {
         }
         double from = va.doubleValue();
         return from + (vb.doubleValue() - from) * (ts - a.ts()) / (b.ts() - a.ts());
+    }
+
+    /**
+     * An analog pen's Average, as Ignition's own historians average an analog tag: every bucket
+     * on the line through the samples. A bucket without samples gets the line at {@code at}, as
+     * {@link #fillLinear} gives it. A bucket with samples gets the time-weighted average of the
+     * line through the sample before it, its own samples and the sample after it
+     * ({@link #averageOnLine}), where Factry's twa holds each value up to the next sample.
+     *
+     * <p>The samples: one raw read of the range (limit {@link #linearRawLimit} per status), the
+     * samples before it, and after a past range the first after it up to now. When the range
+     * holds more, the buckets with samples keep the twa and {@link #fillLinear} reads around the
+     * empty ones, as before. A failed read keeps the twa throughout.
+     *
+     * @param column the twa per bucket, null where Bad; replaced in place
+     */
+    private void fillLinearAverage(String uuid, long[] at, boolean[] empty, long startMs, long rangeEndMs,
+                                   long periodMs, List<BucketFill.Sample> before, Object[] column) {
+        long nowMs = now.getAsLong();
+        long endMs = Math.min(rangeEndMs, nowMs);
+        boolean withSamples = false;
+        for (int i = 0; i < column.length; i++) {
+            withSamples |= column[i] != null && !empty[i];
+        }
+        List<BucketFill.Sample> samples = null;
+        if (withSamples) {
+            try {
+                samples = rawSamples(uuid, startMs, endMs);
+                if (samples != null) {
+                    samples.addAll(before != null ? before : samplesBefore(uuid, startMs));
+                    if (rangeEndMs < nowMs) {
+                        samples.addAll(edgeSamples(uuid, rangeEndMs, nowMs, false));
+                    }
+                }
+            } catch (RuntimeException e) {
+                if (!linearReadFailureLogged) {
+                    linearReadFailureLogged = true;
+                    logger.debug("Could not read the samples of " + uuid
+                            + "; its Average holds the value between samples instead (logged once)", e);
+                }
+                return;
+            }
+        }
+        if (samples == null) {
+            fillLinear(uuid, at, empty, startMs, rangeEndMs, periodMs, before, new Object[][]{column});
+            return;
+        }
+        samples.sort(Comparator.comparingLong(BucketFill.Sample::ts));
+        int first = 0;
+        for (int i = 0; i < column.length; i++) {
+            long b = startMs + i * periodMs;
+            if (column[i] == null || b >= endMs) {
+                continue;
+            }
+            long bucketEnd = Math.min(b + periodMs, endMs);
+            while (first < samples.size() && samples.get(first).ts() < b) {
+                first++;
+            }
+            int after = first;
+            while (after < samples.size() && samples.get(after).ts() < bucketEnd) {
+                after++;
+            }
+            BucketFill.Sample previous = first > 0 ? samples.get(first - 1) : null;
+            BucketFill.Sample next = after < samples.size() ? samples.get(after) : null;
+            Double v = empty[i] ? lineAt(at[i], previous, next)
+                    : averageOnLine(b, bucketEnd, previous, samples.subList(first, after), next);
+            if (v != null) {
+                column[i] = v;
+            }
+        }
+    }
+
+    /**
+     * The time-weighted average over [{@code from}, {@code to}) of the line through
+     * {@code previous}, {@code in} and {@code next}, any of which may be missing. Before the
+     * first sample there is no value, as in Factry's twa, and after the last one its value holds.
+     * Null when one of them is not a Good number (the twa holds the last Good value through Bad
+     * time, as before), or when no line crosses the bucket (the twa is then already right).
+     */
+    static Double averageOnLine(long from, long to, BucketFill.Sample previous, List<BucketFill.Sample> in,
+                                BucketFill.Sample next) {
+        List<BucketFill.Sample> points = new ArrayList<>();
+        if (previous != null) {
+            points.add(previous);
+        }
+        points.addAll(in);
+        if (next != null) {
+            points.add(next);
+        }
+        for (BucketFill.Sample s : points) {
+            if (!s.good() || !(s.value() instanceof Number)) {
+                return null;
+            }
+        }
+        double sum = 0;
+        long covered = 0;
+        boolean line = false;
+        for (int k = 0; k < points.size(); k++) {
+            BucketFill.Sample a = points.get(k);
+            BucketFill.Sample b = k + 1 < points.size() ? points.get(k + 1) : null;
+            long segmentStart = Math.max(a.ts(), from);
+            long segmentEnd = b == null ? to : Math.min(b.ts(), to);
+            if (segmentEnd <= segmentStart) {
+                continue;
+            }
+            if (b == null) {
+                sum += ((Number) a.value()).doubleValue() * (segmentEnd - segmentStart);
+            } else {
+                sum += (lineAt(segmentStart, a, b) + lineAt(segmentEnd, a, b)) / 2 * (segmentEnd - segmentStart);
+                line = true;
+            }
+            covered += segmentEnd - segmentStart;
+        }
+        return line ? sum / covered : null;
+    }
+
+    /** The raw samples in [from, to), of every status; null when one status has {@link #linearRawLimit} or more. */
+    private List<BucketFill.Sample> rawSamples(String uuid, long fromMs, long toMs) {
+        QueryTimeseriesResponse reply = grpcClient.queryTimeseries(withRange(QueryTimeseriesRequest.newBuilder()
+                .addMeasurementUUIDs(uuid).addGroupBy("status").setLimit(linearRawLimit), fromMs, toMs).build());
+        List<BucketFill.Sample> samples = new ArrayList<>();
+        for (Series series : reply.getSeriesList()) {
+            if (series.getDataPointsCount() >= linearRawLimit) {
+                return null;
+            }
+            boolean isGood = isGoodStatus(seriesStatus(series));
+            for (SeriesPoint pt : series.getDataPointsList()) {
+                samples.add(new BucketFill.Sample(pt.getTimestamp(), protoValueToJava(pt.getValue()), isGood));
+            }
+        }
+        return samples;
     }
     /**
      * Whether a bucket's value is right. With several Good statuses in one bucket ("Good",
@@ -1389,25 +1510,35 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     }
 
     /**
-     * Convert a TimeWindow to a Go-style duration string (e.g. "2h30m", "45s").
+     * Convert a TimeWindow to a Go-style duration string (e.g. "2h30m", "45s", "600ms").
      * Factry uses Go's time.ParseDuration() which does not accept ISO 8601.
      */
     static String timeWindowToPeriod(TimeWindow tw) {
-        long totalSeconds = tw.toSeconds();
-        if (totalSeconds <= 0) {
-            return "1m";
+        // Work in milliseconds: Ignition asks for sub-second windows (e.g. 600 ms) when a
+        // trend is zoomed in, and rounding them to whole seconds widens every bucket.
+        // TimeWindow.toMillis() throws for any unit but MILLIS, and toDuration() throws for
+        // date units (days and longer), so pick the conversion by unit.
+        long totalMillis = tw.unit().isTimeBased()
+                ? tw.toDuration().toMillis()
+                : tw.toSeconds() * 1000;
+        // TimeWindow refuses sizes below 1, so this can't happen today. Fail rather than send a
+        // made-up period: a silent 1 minute was the original bug, and "0s" crashes Factry.
+        if (totalMillis <= 0) {
+            throw new IllegalArgumentException("Time window shorter than 1 ms: " + tw);
         }
 
         StringBuilder sb = new StringBuilder();
-        long hours = totalSeconds / 3600;
-        long minutes = (totalSeconds % 3600) / 60;
-        long seconds = totalSeconds % 60;
+        long hours = totalMillis / 3_600_000;
+        long minutes = (totalMillis % 3_600_000) / 60_000;
+        long seconds = (totalMillis % 60_000) / 1000;
+        long millis = totalMillis % 1000;
 
         if (hours > 0) sb.append(hours).append("h");
         if (minutes > 0) sb.append(minutes).append("m");
         if (seconds > 0) sb.append(seconds).append("s");
+        if (millis > 0) sb.append(millis).append("ms");
 
-        return sb.length() > 0 ? sb.toString() : "1m";
+        return sb.toString();
     }
 
     private static final java.util.regex.Pattern DURATION = java.util.regex.Pattern.compile("(\\d+)(ms|h|m|s)");
@@ -1498,21 +1629,6 @@ public class FactryQueryEngine extends AbstractQueryEngine {
     private String deadbandStyle(String tagPath, Measurement m) {
         return measurementCache.tagProperty(tagPath, m, settings.getCollectorUUID(),
                 MeasurementCache.DEADBAND_STYLE, MeasurementCache.DEADBAND_STYLE_SETTING);
-    }
-
-    /**
-     * Tells Ignition each tag's Deadband Style, as Core's historian does, so the aggregates
-     * Ignition computes itself from raw points hold a discrete tag instead of interpolating it.
-     */
-    @Override
-    protected Optional<PropertySet> getProcessorProperties(HistoricalNode node) {
-        Optional<PropertySet> properties = super.getProcessorProperties(node);
-        if (node instanceof FactryRecord r && r.deadbandStyle().isPresent()) {
-            PropertySet set = properties.orElseGet(BasicPropertySet::new);
-            set.set(TagHistoryProps.HistoricalDeadbandStyle, r.deadbandStyle().get());
-            return Optional.of(set);
-        }
-        return properties;
     }
 
     /**
