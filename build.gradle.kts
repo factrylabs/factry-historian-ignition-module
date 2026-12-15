@@ -16,20 +16,13 @@ plugins {
 
 val sdk_version by extra("8.3.3")
 
-val majorMinor = "0.1"
-
-val buildNumberFile = file("build-number.txt")
-val buildNumber = if (buildNumberFile.exists()) {
-    val lines = buildNumberFile.readLines()
-    val savedPrefix = lines.getOrElse(0) { "" }
-    val savedPatch = lines.getOrElse(1) { "0" }.trim().toInt()
-    if (savedPrefix == majorMinor) savedPatch else 0
-} else 0
+// Release builds take their version from the git tag (-PreleaseVersion, set by CI). Local and branch builds are 0.0.0.
+val releaseVersion = project.findProperty("releaseVersion")?.toString() ?: "0.0.0"
 
 val timestamp = SimpleDateFormat("yyyyMMddHH").format(Date())
 
 allprojects {
-    version = "${majorMinor}.${buildNumber}"
+    version = releaseVersion
 }
 
 ignitionModule {
