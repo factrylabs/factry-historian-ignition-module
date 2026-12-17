@@ -43,6 +43,15 @@ class HistorianMetricsTest {
         assertEquals(2, metrics.getStoreErrorCount());
     }
 
+    @Test
+    void recordSent_countsGoodAndOtherPointsApart() {
+        metrics.recordSent(5, 1);
+        metrics.recordSent(2, 0);
+
+        assertEquals(7, metrics.getSentGoodPointCount());
+        assertEquals(1, metrics.getSentNotGoodPointCount());
+    }
+
     // --- raw query metrics ---
 
     @Test
@@ -81,11 +90,14 @@ class HistorianMetricsTest {
     void reset_clearsAllCounters() {
         metrics.recordStore(5, 100);
         metrics.recordStoreError();
+        metrics.recordSent(4, 2);
         metrics.recordRawQuery(10, 200);
         metrics.recordAggregatedQuery(3, 50);
 
         metrics.reset();
 
+        assertEquals(0, metrics.getSentGoodPointCount());
+        assertEquals(0, metrics.getSentNotGoodPointCount());
         assertEquals(0, metrics.getStoreCount());
         assertEquals(0, metrics.getStorePointCount());
         assertEquals(0, metrics.getStoreTotalMs());
