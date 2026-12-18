@@ -136,7 +136,9 @@ The single point of contact with Factry. Wraps a gRPC `ManagedChannel` and expos
 | `testConnection()` | `GetCollector` (5 s deadline) | Connection and token check; not `GetMeasurements`, which is too slow on large sites |
 
 **Key design points:**
-- **TLS modes**: plain text, TLS with bundled CA cert, TLS with insecure trust (skip verification), fallback to system trust store
+- **TLS**: on unless **Plain Text (No TLS)** is on; also with it on when the token's `use-self-signed-certificate` claim is true, as Factry's own collectors do, or with Skip TLS Verification or a Custom CA. Plain text logs a WARN that the token is sent unencrypted. The checkbox is "Plain Text", off by default, because Ignition's create form shows no defaults. An older profile's "Use TLS" off becomes Plain Text on when it loads
+- **Certificate check**, in order: Skip TLS Verification (none); a Custom CA (system CAs plus that CA, against the host); with the token's claim, `FactryOrSystemTrustManager` (system CAs against the host, or Factry's root CA, bundled as `factry-historian-ca.crt`, with the name `historian.factry.local`); otherwise the system CAs against the host. The real host is sent as SNI and `:authority`
+- **Factry's built-in certificate**: its private key is in every copy of Factry, so the check proves "a Factry with the built-in certificate", not "your Factry": anyone who can redirect the traffic can present it and get the token. For real verification give Factry (or a proxy in front of it) its own certificate and paste its CA
 - **Token stays out of the log**: Netty's frame logger `io.grpc.netty.shaded.io.grpc.netty.NettyClientHandler` writes every header at DEBUG, the token included. The client gives it its own INFO level before every call, so DEBUG on `io.grpc`, root or any level between does not reach it, also after a logback reload. That is why the Logs page shows INFO on this logger. Never set that exact logger to DEBUG on a production gateway.
 - **Frame logger side effects**: the logger is shared, so every module that bundles grpc-netty-shaded loses its frame DEBUG too, and the INFO level stays after this module is uninstalled, until logback reloads its configuration or the gateway restarts.
 - **Connection tracking**: `connected` flag set to `false` on `createPoints()` failure, checked by `StorageEngine.isEngineUnavailable()` so S&F can buffer without hitting the network
@@ -157,6 +159,7 @@ In-memory cache of Factry measurements and assets. Both the storage engine and q
 - `refresh(grpcClient)` — fetches all measurements from Factry, replaces the maps. Only keeps measurements with `status=Active`
 - `getOrCreateUUID(tagPath, grpcClient, value)` — cache lookup with auto-creation: on miss, creates the measurement in Factry, polls until visible, returns UUID. Includes concurrent creation prevention (`pendingCreations` set) and data type detection from the value
 - `evictByUUID(uuid)` — removes a measurement so it gets re-created on next write (used when Factry rejects points for deleted measurements)
+- Before creating a measurement, the write path looks its exact name up in Factry and reuses an Active one. Measurements that are not Active (Discovered, ...) are kept in `inactiveByName`, for the write path only. Values for a tag whose measurement exists only in another status are discarded (`WriteRefusal.NOT_ACTIVE`): counted as handled, so store and forward does not retry them, with one warning per flush naming the newly refused tags and a count in `HistorianMetrics.getDiscardedPointCount()`. The measurement is not created again
 
 **Refreshed every 30 seconds** by `FactryHistoryProvider`'s scheduled executor.
 
@@ -178,8 +181,10 @@ A Java `record` that defines the **Gateway UI form** for creating/editing a hist
 
 | Field | Category | Type | Default |
 |-------|----------|------|---------|
-| `token` | Connection | textarea | *(empty)* |
-| `useTls` | Connection | checkbox | `true` |
+| `collectorToken` | Connection | secret (Embedded or Referenced) | *(none)* |
+| `hostOverride` | Connection | text | *(empty: the token's host)* |
+| `portOverride` | Connection | number | `0` (the token's grpc-port) |
+| `plainText` | Connection | checkbox | `false` |
 | `skipTlsVerification` | Connection | checkbox | `false` |
 | `batchSize` | Advanced | number | `100` |
 | `batchIntervalMs` | Advanced | number | `5000` |
@@ -190,13 +195,21 @@ The `toSettings()` / `fromSettings()` methods convert between the UI record and 
 
 **Note:** The token is the only required connection field. Host, port, and collector UUID are extracted from the JWT automatically.
 
+**Collector token as a secret:** `collectorToken` is a `SecretConfig`: Embedded (encrypted with the gateway's system key) or Referenced (read from a secret provider). `FactryHistoryProvider.resolveToken` reads it at start and on every settings change. An older profile's plain `token` is still used while `collectorToken` is not set, with one WARN per start; `FactryHistorianExtensionPoint.encode` drops it once `collectorToken` is set. Downgrading after such a save loses the token.
+
+The extension point's `validate` refuses only an Embedded value that is not a collector token: Ignition runs it on every decode, and a refused decode does not load the profile at all.
+
+Ignition fires no change for a save without changes, so a Referenced token is read again when Factry refuses the one in use. A token that cannot be read at start (its provider not up yet) does not fail the start: the status says "Collector token cannot be read", every connection check tries again, and the client points at an `.invalid` host meanwhile. Saves and these reloads are synchronized.
+
 ### `FactryHistorianSettings.java`
 
 **Location:** `gateway/src/main/java/.../gateway/FactryHistorianSettings.java`
 
 Internal settings object implementing `HistorianSettings`. Holds all configuration plus derived fields:
 
-- `applyTokenDefaults(token)` — parses the JWT to extract `grpcHost`, `grpcPort`, `collectorUUID`
+- `applyTokenDefaults(token)`: cleans the token with `JwtTokenParser.normalize()`, parses the JWT for the collector, host, port and certificate claim, and returns the cleaned token, which the provider gives to the gRPC client. The host and port used (`getHost()`, `getPort()`) are the overrides when set, else the token's; they are transient, so a resolved value never turns into a stored override, and a new token moves them. It logs once where it connects, whether each value came from the token or an override, and the certificate check. It also reads the token's `use-self-signed-certificate` claim and decides whether the client uses TLS (`usesTls()`)
+- Host and port of profiles saved before the overrides (`grpcHost`, `grpcPort`) are moved into `hostOverride` and `portOverride` when the profile is decoded, so they show in the form and the next save stores the new keys. `localhost` and `9876` were the defaults written with every save, so they count as not set
+- A stored `useTls` ("Use TLS" of older profiles) becomes `plainText` when the profile is decoded: `false` turns Plain Text on, which still means TLS against a Factry whose token claims its built-in certificate. A stored `plainText` wins
 - `validate()` — checks that collector ID, host, port (1-65535), batch size (>0), batch interval (>0) are valid
 
 This is what the engines and gRPC client receive. The separation from `FactryHistorianConfig` allows internal fields (like parsed JWT claims) that aren't shown in the UI.
@@ -215,6 +228,8 @@ Parses the Factry collector JWT token **without signature verification** (the mo
 - `grpc-port` — gRPC port
 
 Used by `FactryHistorianSettings.applyTokenDefaults()`.
+
+`normalize(token)` removes all whitespace (a pasted token often ends with a newline or space, or is wrapped over two lines, and Factry refuses it then) and checks that what remains is three base64url parts separated by dots. Its error message never contains the token.
 
 ### `TagPathUtil.java`
 
@@ -278,6 +293,8 @@ Extends `AbstractStorageEngine`. Receives data points from Ignition's tag system
 5. Maps Ignition `QualityCode` to status string ("Good", "Uncertain", "Bad")
 6. Sends `CreatePoints` gRPC call
 7. On failure: distinguishes connection errors (UNAVAILABLE, DEADLINE_EXCEEDED) from server rejections. On rejection, evicts the measurement UUID and retries once (handles deleted measurements)
+
+Steps 2 to 7 live in `PointWriter`, which the engine calls; it uses no Ignition gateway classes, so unit tests can run it against a fake Factry client.
 
 **`isEngineUnavailable()`** — returns `true` when the gRPC connection is down. This is how S&F knows to buffer instead of attempting writes.
 
@@ -397,11 +414,21 @@ Extends `AbstractHistorian<FactryHistorianSettings>`. The orchestrator that ties
 
 **`getStorageEngine()`** — returns the S&F bridge; the direct storage engine only if startup failed before the bridge was created
 
-**`getStatus()`** — returns the result of the last scheduled connection check
+**`getStatus()`** — from `WriteHealth`, fed by the scheduled connection check and by every write: Errored when the last check failed, with the reason (Factry unreachable, the token refused, or the collector deleted) and Factry's own text in the details, logged once per reason and once on recovery; also when every write failed for at least 30 s while the check passes (refused, for example `INTERNAL` while Factry's InfluxDB is down, or timed out), until a write is stored again. Store and forward keeps the data as before. The log has one WARN per answer from Factry, one when the status turns Errored, a summary about every 5 minutes and the totals on recovery, each naming the profile; while writes fail, the quarantine retry logs at DEBUG.
+
+With Factry as a History Splitter's primary, an Errored status also sends the splitter's queries to the secondary: Ignition's splitter uses a historian only while its status is Good.
 
 **`handleSettingsChange()`** — reconfigures gRPC client, refreshes cache, updates engines. No restart needed.
 
-**`handleNameChange()`** — returns `true` (no-op). Measurement names in Factry don't include the historian profile name.
+Ignition 8.3.3 to 8.3.6 call it on every save, also a rename-only save, so a save that changes nothing (the form compared as `FactryHistorianConfig`, the token's values, and what the gRPC client was set up with) changes nothing and returns `true`.
+
+A cache refresh that fails (Factry down) is only a WARN while the Factry host, port and collector stay the same; the scheduled sync retries it. For another Factry or collector it returns `false`, so Ignition restarts the profile with an empty cache.
+
+**`handleNameChange()`** — applies settings changed in the same save (Ignition 8.3.8 and newer call only this on a rename), and otherwise returns `true`: the running instance keeps forwarding from the store and forward engine named after the old name. Factry needs nothing, as measurement names don't include the profile name.
+
+From the profile's next start it buffers in an engine with the new name, and data left in the old engine is not forwarded. So a rename logs one WARN with the old engine's pending and quarantined counts (an INFO when it is empty; a rename in letter case only keeps the engine). Renaming the profile back forwards that data again.
+
+Ignition's own `SinkLifecycleEvent.sinkRenamed` would move the data, but only for a third-party engine, which Ignition does not start at boot and unloads when the profile stops, dropping tag data sent to it. The module keeps the ordinary engine. In historian 1.3.3 to 1.3.6, `histprov:<new name>` may not resolve until the profile restarts.
 
 **`retryQuarantinedData()`** — moves quarantined S&F records back to pending. Ignition never auto-retries quarantined data, but our failures are almost always transient connection issues.
 
