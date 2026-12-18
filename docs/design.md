@@ -311,8 +311,8 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 | Count | `count`: every bucket gets the number of its Good samples, summed over Good statuses, and 0 (Good) when it has none, as Ignition's own Count does (Ignition would otherwise copy a neighbour's count into it); buckets from now on are Bad. One request per pen |
 | LastValue | `last` |
 | Range | `spread` |
-| Variance | `variance` |
-| StdDev | `stddev` |
+| Variance | `stddev` and `count`: s² (n - 1) / n, 0 for one sample (see below) |
+| StdDev | `stddev` and `count`: s √((n - 1) / n), 0 for one sample (see below) |
 | MinMax | queries `min` and `max` separately, a pair per bucket |
 
 **Average** is time-weighted, as Ignition's own: each value counts until the next sample, also a value from before the range. Factry's `twa` is only right with fill `previous`. It refuses group by, so a tag filter keeps the samples with status exactly `Good`: Bad values stay out, but the last Good value is held through Bad time, and Good sub-statuses are left out. The range stops at now. Every bucket gets a point: the buckets before the first Good sample and after now get a Bad point without a value. Boolean and String tags keep `mean`, as `twa` refuses them. One request per pen. An analog tag's buckets without samples lie on the straight line between the samples around them (see **Fill per Deadband Style**).
@@ -321,6 +321,7 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 - Good samples in the bucket: Factry's aggregate over those samples, grouped by status with only the Good series kept. Several Good statuses in one bucket (`Good`, `GoodLocalOverride`; only data from other collectors has them) give one point: the smallest minimum, the largest maximum, the summed sum, the latest LastValue. SimpleAverage, Range, Variance and StdDev cannot be combined from per-status values, so such a bucket is marked Uncertain.
 - No samples, and the status held from before is Good: the value held, as Ignition's own aggregates take the value at the block start. Range is 0 there; Sum, Variance and StdDev have no value (Bad). For an analog tag see **Fill per Deadband Style** below.
 - Otherwise (only Bad or Uncertain samples, a status held that is not Good, before the first sample, and from now on): a Bad point without a value, not NaN, which the Power Chart's strict JSON refuses.
+- Variance and StdDev: Ignition's are population values (divide by n); Factry's `stddev` is the sample value (divides by n - 1, none for one sample), and Factry 8.2.3 has no `variance`. So a `count` of the Good samples per bucket is read too and `stddev` scaled; one sample gives 0. Samples 1, 2, 3 give Variance 0.667 and StdDev 0.816 (Factry's `stddev` says 1.0).
 - Requests per pen: Factry's `last` per status says which statuses each bucket holds and the value held after it, plus the aggregate per status (two for MinMax, none for LastValue), so 2 or 3 instead of 1. The last sample before a bucket is read when the range starts with empty buckets, after a bucket holding several statuses when an empty bucket follows, and for LastValue in a bucket with several Good statuses: at most 10 such reads per pen. Past that such an empty bucket is Bad.
 
 - Time window → Go duration conversion (e.g., `TimeWindow(2h30m)` → `"2h30m0s"`)
