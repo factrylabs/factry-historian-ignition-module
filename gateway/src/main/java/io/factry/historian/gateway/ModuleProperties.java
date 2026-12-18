@@ -56,8 +56,17 @@ public final class ModuleProperties {
         return getLong("measurement.cache.refresh.seconds", 30);
     }
 
+    /** How long a read remembers that Factry has no measurement with a name. */
+    public static long getMeasurementLookupMissSeconds() {
+        return getLong("measurement.lookup.miss.seconds", 60);
+    }
+
     public static int getMeasurementCachePageSize() {
         return (int) getLong("measurement.cache.page.size", 5000);
+    }
+
+    public static long getRawQueryMaxPoints() {
+        return getLong("query.raw.max.points", 500_000);
     }
 
     private static long getLong(String key, long defaultValue) {
