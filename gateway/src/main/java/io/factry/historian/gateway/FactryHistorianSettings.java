@@ -1,6 +1,8 @@
 package io.factry.historian.gateway;
 
 import com.inductiveautomation.historian.gateway.api.config.HistorianSettings;
+import com.inductiveautomation.ignition.gateway.dataroutes.openapi.annotations.NonSecret;
+import com.inductiveautomation.ignition.gateway.secrets.SecretConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -13,12 +15,36 @@ public class FactryHistorianSettings implements HistorianSettings {
     private static final int DEFAULT_GRPC_PORT = 9876;
     private String grpcHost = DEFAULT_GRPC_HOST;
     private int grpcPort = DEFAULT_GRPC_PORT;
+    // grpcHost and grpcPort as stored, kept at the first applyTokenDefaults: that one replaces the
+    // defaults with the token's values, and a later token (from a secret provider) must start from
+    // the stored values again.
+    private transient String storedGrpcHost;
+    private transient Integer storedGrpcPort;
+    // On only for a Factry whose gRPC TLS is off (USE_SELF_SIGNED_CERTIFICATE=false) with nothing in
+    // between that ends TLS. Null (not stored) is off; a Boolean so decode can tell it from a stored
+    // false, which then wins over a legacy useTls.
+    private Boolean plainText;
+    // "Use TLS" as older profiles hold it; moved into plainText when the profile is decoded.
+    private Boolean useTls;
+    // Resolved by applyTokenDefaults: TLS unless Plain Text is on; also with it on when the token says
+    // Factry serves its built-in certificate, which Factry's own collectors then always use TLS for,
+    // and when Skip TLS Verification or a Custom CA is set, which only make sense with TLS.
+    private transient boolean tls = true;
+    private transient boolean factryCertificate;
     private boolean debugLogging = false;
-    private boolean useTls = false;
     private boolean skipTlsVerification = false;
+    // The collector token: encrypted with the gateway's key (Embedded) or read from a secret
+    // provider (Referenced).
+    private SecretConfig collectorToken;
+    // The token in plain text, as profiles saved before collectorToken existed hold it. Only read
+    // while collectorToken is not set; FactryHistorianExtensionPoint.encode leaves it out then, so
+    // the first save with collectorToken removes the plain copy from config.json.
+    // @NonSecret: deliberately a plain string, so Ignition does not warn at every start that a
+    // field named like a secret is not a SecretConfig.
+    @NonSecret
     private String token = "";
-    // Optional PEM-encoded CA certificate(s) to trust in addition to the system and bundled
-    // Factry CAs — for Historians fronted by an internal/enterprise CA or a self-signed cert.
+    // Optional PEM-encoded CA certificate(s) to trust in addition to the system CAs, for a
+    // Historian (or a proxy in front of it) with a certificate of its own.
     private String customCaCert = "";
     // Tag-path delimiter for tree-view splitting in the browser/Power Chart.
     // Default is empty (flat list). An Ignition 8.3 bug prevents defaultSettings()
@@ -69,12 +95,35 @@ public class FactryHistorianSettings implements HistorianSettings {
         this.debugLogging = debugLogging;
     }
 
-    public boolean isUseTls() {
-        return useTls;
+    /** An older profile's "Use TLS" off becomes Plain Text on, unless Plain Text is stored too. */
+    void moveLegacyConnectionSettings() {
+        if (plainText == null && useTls != null) {
+            plainText = !useTls;
+        }
+        useTls = null;
     }
 
+    public boolean isPlainText() {
+        return plainText != null && plainText;
+    }
+
+    public void setPlainText(boolean plainText) {
+        this.plainText = plainText;
+    }
+
+    /** "Use TLS" as older code sets it: off is Plain Text on. */
     public void setUseTls(boolean useTls) {
-        this.useTls = useTls;
+        this.plainText = !useTls;
+    }
+
+    /** Whether the client uses TLS; set by {@link #applyTokenDefaults(String)}. */
+    public boolean usesTls() {
+        return tls;
+    }
+
+    /** The token says Factry serves its built-in certificate; set by {@link #applyTokenDefaults(String)}. */
+    public boolean usesFactryCertificate() {
+        return factryCertificate;
     }
 
     public boolean isSkipTlsVerification() {
@@ -85,6 +134,15 @@ public class FactryHistorianSettings implements HistorianSettings {
         this.skipTlsVerification = skipTlsVerification;
     }
 
+    public SecretConfig getCollectorToken() {
+        return collectorToken;
+    }
+
+    public void setCollectorToken(SecretConfig collectorToken) {
+        this.collectorToken = collectorToken;
+    }
+
+    /** The token in plain text from a profile saved before {@link #getCollectorToken()} existed. */
     public String getToken() {
         return token;
     }
@@ -114,43 +172,82 @@ public class FactryHistorianSettings implements HistorianSettings {
      * These fields are no longer exposed in the UI — the token is the single
      * source of truth for connection settings.
      *
-     * @param resolvedToken the plaintext JWT string
+     * @param resolvedToken the plaintext JWT string, as pasted
+     * @return the token to send to Factry, see {@link JwtTokenParser#normalize(String)}
      * @throws IllegalArgumentException if the token is not a valid Factry collector token
      */
-    public void applyTokenDefaults(String resolvedToken) {
-        var payload = JwtTokenParser.parsePayload(resolvedToken)
+    public String applyTokenDefaults(String resolvedToken) {
+        Claims claims = parseClaims(resolvedToken);
+        this.collectorUUID = claims.collectorUUID();
+        this.collectorName = claims.collectorName();
+        this.factryCertificate = claims.factryCertificate();
+        this.tls = !isPlainText() || factryCertificate || skipTlsVerification
+                || (customCaCert != null && !customCaCert.isBlank());
+
+        if (storedGrpcHost == null) {
+            storedGrpcHost = grpcHost;
+            storedGrpcPort = grpcPort;
+        }
+        // Only apply host/port from token if config still has defaults.
+        if (DEFAULT_GRPC_HOST.equals(storedGrpcHost)) {
+            this.grpcHost = claims.host();
+        } else {
+            this.grpcHost = storedGrpcHost;
+            logger.info("Config grpcHost '{}' overrides token host '{}'", storedGrpcHost, claims.host());
+        }
+        if (DEFAULT_GRPC_PORT == storedGrpcPort) {
+            this.grpcPort = claims.port();
+        } else {
+            this.grpcPort = storedGrpcPort;
+            logger.info("Config grpcPort '{}' overrides token port '{}'", storedGrpcPort, claims.port());
+        }
+
+        logger.info("Extracted from token: collectorName={}, collectorUUID={}, host={}, port={}, {}",
+                collectorName, collectorUUID, grpcHost, grpcPort,
+                FactryGrpcClient.tlsLabel(tls, skipTlsVerification, customCaCert, factryCertificate));
+        if (isPlainText() && tls) {
+            logger.info("Collector {}: Plain Text (No TLS) is on, but {}. Connecting with TLS.", collectorName,
+                    factryCertificate ? "the token says Factry serves its built-in certificate, which always uses TLS"
+                            : "Skip TLS Verification or a Custom CA Certificate is set, which need TLS");
+        } else if (!tls) {
+            logger.warn("Collector {}: Plain Text (No TLS) is on, so the collector token is sent unencrypted to {}:{}."
+                    + " Turn it off unless Factry's gRPC TLS is off and nothing in between can read the traffic.",
+                    collectorName, grpcHost, grpcPort);
+        }
+        return claims.token();
+    }
+
+    /**
+     * Whether {@code token} is a Factry collector token this module can use, without logging or
+     * changing anything: for the check when a profile is saved.
+     *
+     * @throws IllegalArgumentException with what is wrong; the message leaves the token out
+     */
+    static void checkToken(String token) {
+        parseClaims(token);
+    }
+
+    private record Claims(String token, String collectorUUID, String collectorName, String host, int port,
+                          boolean factryCertificate) {}
+
+    private static Claims parseClaims(String resolvedToken) {
+        String token = JwtTokenParser.normalize(resolvedToken);
+        var payload = JwtTokenParser.parsePayload(token)
                 .orElseThrow(() -> new IllegalArgumentException(
                         "Invalid token: not a valid JWT. Paste the collector token generated by Factry Historian."));
-
-        this.collectorUUID = JwtTokenParser.getCollectorUUID(payload)
+        String uuid = JwtTokenParser.getCollectorUUID(payload)
                 .orElseThrow(() -> new IllegalArgumentException(
                         "Invalid token: missing collector UUID. Ensure this is a Factry collector token."));
-
-        this.collectorName = JwtTokenParser.getCollectorName(payload)
+        String name = JwtTokenParser.getCollectorName(payload)
                 .orElseThrow(() -> new IllegalArgumentException(
                         "Invalid token: missing collector name. Ensure this is a Factry collector token."));
-
-        // Only apply host/port from token if config still has defaults.
-        String tokenHost = JwtTokenParser.getHost(payload)
+        String host = JwtTokenParser.getHost(payload)
                 .orElseThrow(() -> new IllegalArgumentException(
                         "Invalid token: missing host (aud claim). Ensure this is a Factry collector token."));
-        if (DEFAULT_GRPC_HOST.equals(this.grpcHost)) {
-            this.grpcHost = tokenHost;
-        } else {
-            logger.info("Config grpcHost '{}' overrides token host '{}'", this.grpcHost, tokenHost);
-        }
-
-        int tokenPort = JwtTokenParser.getGrpcPort(payload)
+        int port = JwtTokenParser.getGrpcPort(payload)
                 .orElseThrow(() -> new IllegalArgumentException(
                         "Invalid token: missing or invalid gRPC port. Ensure this is a Factry collector token."));
-        if (DEFAULT_GRPC_PORT == this.grpcPort) {
-            this.grpcPort = tokenPort;
-        } else {
-            logger.info("Config grpcPort '{}' overrides token port '{}'", this.grpcPort, tokenPort);
-        }
-
-        logger.info("Extracted from token: collectorName={}, collectorUUID={}, host={}, port={}",
-                collectorName, collectorUUID, grpcHost, grpcPort);
+        return new Claims(token, uuid, name, host, port, JwtTokenParser.usesFactryCertificate(payload));
     }
 
     /**
@@ -180,10 +277,12 @@ public class FactryHistorianSettings implements HistorianSettings {
         return "FactryHistorianSettings{" +
                 "collectorName='" + collectorName + '\'' +
                 ", collectorUUID='" + collectorUUID + '\'' +
+                ", collectorToken=" + (collectorToken == null ? (token == null || token.isBlank() ? "none" : "plain text")
+                        : collectorToken.getType()) +
                 ", grpcHost='" + grpcHost + '\'' +
                 ", grpcPort=" + grpcPort +
                 ", debugLogging=" + debugLogging +
-                ", useTls=" + useTls +
+                ", plainText=" + plainText +
                 ", skipTlsVerification=" + skipTlsVerification +
                 ", delimiter='" + delimiter + '\'' +
                 ", customCaCert='" + (customCaCert == null || customCaCert.isBlank() ? "" : "<set>") + '\'' +
