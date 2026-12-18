@@ -53,6 +53,8 @@ class FakeFactryClient extends FactryGrpcClient {
     /** Requests that match {@link #failWhen} fail with this status, when set. */
     Status failWith = null;
     java.util.function.Predicate<QueryTimeseriesRequest> failWhen = q -> true;
+    /** When set, listing measurements fails with this status. */
+    Status listFailure = null;
 
     FakeFactryClient() {
         super("localhost", 1, "collector", "token", false, false, null);
@@ -112,6 +114,9 @@ class FakeFactryClient extends FactryGrpcClient {
 
     @Override
     public Measurements getMeasurementsByFilter(GetMeasurementsByFilterRequest request) {
+        if (listFailure != null) {
+            throw listFailure.asRuntimeException();
+        }
         return Measurements.newBuilder().addAllMeasurements(measurements.values())
                 .setTotal(measurements.size()).build();
     }
