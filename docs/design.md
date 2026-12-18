@@ -157,6 +157,7 @@ In-memory cache of Factry measurements and assets. Both the storage engine and q
 - `refresh(grpcClient)` — fetches all measurements from Factry, replaces the maps. Only keeps measurements with `status=Active`
 - `getOrCreateUUID(tagPath, grpcClient, value)` — cache lookup with auto-creation: on miss, creates the measurement in Factry, polls until visible, returns UUID. Includes concurrent creation prevention (`pendingCreations` set) and data type detection from the value
 - `evictByUUID(uuid)` — removes a measurement so it gets re-created on next write (used when Factry rejects points for deleted measurements)
+- Before creating a measurement, the write path looks its exact name up in Factry and reuses an Active one. Measurements that are not Active (Discovered, ...) are kept in `inactiveByName`, for the write path only. Values for a tag whose measurement exists only in another status are discarded (`WriteRefusal.NOT_ACTIVE`): counted as handled, so store and forward does not retry them, with one warning per flush naming the newly refused tags and a count in `HistorianMetrics.getDiscardedPointCount()`. The measurement is not created again
 
 **Refreshed every 30 seconds** by `FactryHistoryProvider`'s scheduled executor.
 
@@ -178,7 +179,7 @@ A Java `record` that defines the **Gateway UI form** for creating/editing a hist
 
 | Field | Category | Type | Default |
 |-------|----------|------|---------|
-| `token` | Connection | textarea | *(empty)* |
+| `collectorToken` | Connection | secret (Embedded or Referenced) | *(none)* |
 | `useTls` | Connection | checkbox | `true` |
 | `skipTlsVerification` | Connection | checkbox | `false` |
 | `batchSize` | Advanced | number | `100` |
@@ -190,13 +191,19 @@ The `toSettings()` / `fromSettings()` methods convert between the UI record and 
 
 **Note:** The token is the only required connection field. Host, port, and collector UUID are extracted from the JWT automatically.
 
+**Collector token as a secret:** `collectorToken` is a `SecretConfig`: Embedded (encrypted with the gateway's system key) or Referenced (read from a secret provider). `FactryHistoryProvider.resolveToken` reads it at start and on every settings change. An older profile's plain `token` is still used while `collectorToken` is not set, with one WARN per start; `FactryHistorianExtensionPoint.encode` drops it once `collectorToken` is set. Downgrading after such a save loses the token.
+
+The extension point's `validate` refuses only an Embedded value that is not a collector token: Ignition runs it on every decode, and a refused decode does not load the profile at all.
+
+Ignition fires no change for a save without changes, so a Referenced token is read again when Factry refuses the one in use. A token that cannot be read at start (its provider not up yet) does not fail the start: the status says "Collector token cannot be read", every connection check tries again, and the client points at an `.invalid` host meanwhile. Saves and these reloads are synchronized.
+
 ### `FactryHistorianSettings.java`
 
 **Location:** `gateway/src/main/java/.../gateway/FactryHistorianSettings.java`
 
 Internal settings object implementing `HistorianSettings`. Holds all configuration plus derived fields:
 
-- `applyTokenDefaults(token)` — parses the JWT to extract `grpcHost`, `grpcPort`, `collectorUUID`
+- `applyTokenDefaults(token)`: cleans the token with `JwtTokenParser.normalize()`, parses the JWT to extract `grpcHost`, `grpcPort`, `collectorUUID`, and returns the cleaned token, which the provider gives to the gRPC client
 - `validate()` — checks that collector ID, host, port (1-65535), batch size (>0), batch interval (>0) are valid
 
 This is what the engines and gRPC client receive. The separation from `FactryHistorianConfig` allows internal fields (like parsed JWT claims) that aren't shown in the UI.
@@ -215,6 +222,8 @@ Parses the Factry collector JWT token **without signature verification** (the mo
 - `grpc-port` — gRPC port
 
 Used by `FactryHistorianSettings.applyTokenDefaults()`.
+
+`normalize(token)` removes all whitespace (a pasted token often ends with a newline or space, or is wrapped over two lines, and Factry refuses it then) and checks that what remains is three base64url parts separated by dots. Its error message never contains the token.
 
 ### `TagPathUtil.java`
 
@@ -278,6 +287,8 @@ Extends `AbstractStorageEngine`. Receives data points from Ignition's tag system
 5. Maps Ignition `QualityCode` to status string ("Good", "Uncertain", "Bad")
 6. Sends `CreatePoints` gRPC call
 7. On failure: distinguishes connection errors (UNAVAILABLE, DEADLINE_EXCEEDED) from server rejections. On rejection, evicts the measurement UUID and retries once (handles deleted measurements)
+
+Steps 2 to 7 live in `PointWriter`, which the engine calls; it uses no Ignition gateway classes, so unit tests can run it against a fake Factry client.
 
 **`isEngineUnavailable()`** — returns `true` when the gRPC connection is down. This is how S&F knows to buffer instead of attempting writes.
 
@@ -397,7 +408,9 @@ Extends `AbstractHistorian<FactryHistorianSettings>`. The orchestrator that ties
 
 **`getStorageEngine()`** — returns the S&F bridge; the direct storage engine only if startup failed before the bridge was created
 
-**`getStatus()`** — returns the result of the last scheduled connection check
+**`getStatus()`** — from `WriteHealth`, fed by the scheduled connection check and by every write: Errored when the last check failed, with the reason (Factry unreachable, the token refused, or the collector deleted) and Factry's own text in the details, logged once per reason and once on recovery; also when every write failed for at least 30 s while the check passes (refused, for example `INTERNAL` while Factry's InfluxDB is down, or timed out), until a write is stored again. Store and forward keeps the data as before. The log has one WARN per answer from Factry, one when the status turns Errored, a summary about every 5 minutes and the totals on recovery, each naming the profile; while writes fail, the quarantine retry logs at DEBUG.
+
+With Factry as a History Splitter's primary, an Errored status also sends the splitter's queries to the secondary: Ignition's splitter uses a historian only while its status is Good.
 
 **`handleSettingsChange()`** — reconfigures gRPC client, refreshes cache, updates engines. No restart needed.
 

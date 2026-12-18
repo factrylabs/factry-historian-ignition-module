@@ -149,6 +149,32 @@ public class FactryGrpcClient {
         }
     }
 
+    /**
+     * Same call as {@link #getMeasurementsByFilter}, bounded by the write deadline. For the small
+     * single-name lookups on the store-and-forward path, so a Factry that accepts the connection
+     * but never answers cannot block the write. Not for the full cache refresh, which pages
+     * through every measurement and can take longer.
+     */
+    public Measurements getMeasurementsByFilterWithDeadline(GetMeasurementsByFilterRequest request) {
+        logger.debug("Sending GetMeasurementsByFilter with deadline");
+        channelLock.readLock().lock();
+        try {
+            Measurements reply = blockingStub
+                    .withDeadlineAfter(WRITE_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .getMeasurementsByFilter(request);
+            connected = true;
+            return reply;
+        } catch (StatusRuntimeException e) {
+            Status.Code code = e.getStatus().getCode();
+            if (code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED) {
+                connected = false;
+            }
+            throw e;
+        } finally {
+            channelLock.readLock().unlock();
+        }
+    }
+
     public QueryTimeseriesResponse queryTimeseries(QueryTimeseriesRequest request) {
         logger.debug("Sending QueryTimeseries for {} measurements", request.getMeasurementUUIDsCount());
         channelLock.readLock().lock();
@@ -472,6 +498,15 @@ public class FactryGrpcClient {
         return channel.isShutdown();
     }
 
+    /** Whether {@code e} says Factry could not be reached in time: UNAVAILABLE or DEADLINE_EXCEEDED. */
+    static boolean isConnectionError(Throwable e) {
+        if (!(e instanceof StatusRuntimeException)) {
+            return false;
+        }
+        Status.Code code = ((StatusRuntimeException) e).getStatus().getCode();
+        return code == Status.Code.UNAVAILABLE || code == Status.Code.DEADLINE_EXCEEDED;
+    }
+
     public boolean isConnected() {
         return connected;
     }
@@ -491,12 +526,20 @@ public class FactryGrpcClient {
      * @return true if the server answers for this collector
      */
     public boolean testConnection() {
+        return checkConnection().isOk();
+    }
+
+    /**
+     * {@link #testConnection()}, with Factry's answer: OK, or why not (unreachable, a refused
+     * token, a deleted collector), for the profile status.
+     */
+    public Status checkConnection() {
         channelLock.readLock().lock();
         try {
             blockingStub.withDeadlineAfter(5, TimeUnit.SECONDS)
                     .getCollector(Empty.getDefaultInstance());
             connected = true;
-            return true;
+            return Status.OK;
         } catch (Exception e) {
             connected = false;
             if (e instanceof StatusRuntimeException sre
@@ -507,9 +550,19 @@ public class FactryGrpcClient {
                 channel.enterIdle();
             }
             logger.debug("Connection test failed: {}", e.getMessage());
-            return false;
+            return Status.fromThrowable(e);
         } finally {
             channelLock.readLock().unlock();
         }
+    }
+
+    /**
+     * Whether Factry says the collector of the token was deleted. Factry v8.2.3 answers every
+     * call with NOT_FOUND "collector is deleted" then; there is no distinct code for it.
+     */
+    static boolean isCollectorDeleted(Status status) {
+        return status.getCode() == Status.Code.NOT_FOUND
+                && status.getDescription() != null
+                && status.getDescription().contains("collector is deleted");
     }
 }

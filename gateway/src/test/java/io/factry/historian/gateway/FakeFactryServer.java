@@ -31,13 +31,42 @@ import java.util.concurrent.CopyOnWriteArrayList;
 final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements AutoCloseable {
 
     private final Map<String, Measurement> measurements = new ConcurrentHashMap<>();
+    /** The authorization header of every call, in order. */
+    final List<String> authorizations = new CopyOnWriteArrayList<>();
+    /** When set, calls with another token fail UNAUTHENTICATED, as Factry answers a revoked token. */
+    volatile String acceptedToken = null;
+
     private final Server server;
 
     FakeFactryServer() throws Exception {
         // Loopback only: forPort(0) binds the wildcard address, and macOS can hand out a port that
         // another process already holds on 127.0.0.1, so the client would talk to that process.
         server = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
-                .addService(this).build().start();
+                .addService(io.grpc.ServerInterceptors.intercept(this, recordAuthorization())).build().start();
+    }
+
+    private io.grpc.ServerInterceptor recordAuthorization() {
+        io.grpc.Metadata.Key<String> key =
+                io.grpc.Metadata.Key.of("authorization", io.grpc.Metadata.ASCII_STRING_MARSHALLER);
+        return new io.grpc.ServerInterceptor() {
+            @Override
+            public <Q, A> io.grpc.ServerCall.Listener<Q> interceptCall(io.grpc.ServerCall<Q, A> call,
+                    io.grpc.Metadata headers, io.grpc.ServerCallHandler<Q, A> next) {
+                String authorization = String.valueOf(headers.get(key));
+                authorizations.add(authorization);
+                String accepted = acceptedToken;
+                if (accepted != null && !authorization.equals("Bearer " + accepted)) {
+                    call.close(io.grpc.Status.UNAUTHENTICATED.withDescription("invalid auth token"),
+                            new io.grpc.Metadata());
+                    return new io.grpc.ServerCall.Listener<>() {};
+                }
+                return next.startCall(call, headers);
+            }
+        };
+    }
+
+    int port() {
+        return server.getPort();
     }
 
     FactryGrpcClient client() {
@@ -78,6 +107,41 @@ final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements 
         int to = (int) Math.min(all.size(), from + request.getPagination().getLimit());
         observer.onNext(Measurements.newBuilder().addAllMeasurements(all.subList(from, to))
                 .setTotal(all.size()).build());
+        observer.onCompleted();
+    }
+
+    /** The connection check: answers with no measurements. */
+    @Override
+    public void getMeasurements(io.factry.historian.proto.MeasurementRequest request,
+                                StreamObserver<Measurements> observer) {
+        observer.onNext(Measurements.getDefaultInstance());
+        observer.onCompleted();
+    }
+
+    /** The connection check, once it asks for the collector instead. */
+    @Override
+    public void getCollector(com.google.protobuf.Empty request,
+                             StreamObserver<io.factry.historian.proto.Collector> observer) {
+        observer.onNext(io.factry.historian.proto.Collector.newBuilder().setUuid("collector").build());
+        observer.onCompleted();
+    }
+
+    /** RegisterCollector calls, then the "status" of every UpdateCollectorState, in order. */
+    final List<String> registrations = new CopyOnWriteArrayList<>();
+
+    @Override
+    public void registerCollector(io.factry.historian.proto.RegisterCollectorSchema request,
+                                  StreamObserver<io.factry.historian.proto.Collector> observer) {
+        registrations.add("register");
+        observer.onNext(io.factry.historian.proto.Collector.newBuilder().setUuid("collector").build());
+        observer.onCompleted();
+    }
+
+    @Override
+    public void updateCollectorState(Struct request, StreamObserver<com.google.protobuf.Empty> observer) {
+        registrations.add(request.getFieldsOrDefault("status", com.google.protobuf.Value.getDefaultInstance())
+                .getStringValue());
+        observer.onNext(com.google.protobuf.Empty.getDefaultInstance());
         observer.onCompleted();
     }
 
