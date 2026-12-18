@@ -116,6 +116,11 @@ class FakeFactryClient extends FactryGrpcClient {
                 .setTotal(measurements.size()).build();
     }
 
+    @Override
+    public Measurements getMeasurementsByFilterWithDeadline(GetMeasurementsByFilterRequest request) {
+        return getMeasurementsByFilter(request);
+    }
+
     /** Every CreateMeasurements request, in order. */
     final List<CreateMeasurementsRequest> creates = new ArrayList<>();
 
