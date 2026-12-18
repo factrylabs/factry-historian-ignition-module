@@ -278,14 +278,21 @@ class AnalogFillTest {
     }
 
     @Test
-    void theAverageOfABucketNextToBadTime_staysAsItWas() throws Exception {
+    void theAverageOfABucketNextToBadTime_coversItsGoodTimeOnly() throws Exception {
         String u = factry.addMeasurement("default/out", "number", "Float8");
         factry.add(u, T0, 0, "Good");
         factry.add(u, T0 + 30_000, 99, "Bad");
         factry.add(u, T0 + 66_000, 66, "Good");
-        // No line runs into or out of a Bad sample: Factry's twa over the Good samples, which
-        // holds 0 through the Bad time, as before the line.
-        assertClose(List.of(0.0, 0.0, 0.0, 0.0, 0.0, 33.0), column(AggregationMode.Average));
+        // No line runs into or out of a Bad sample. The buckets that are Bad throughout are
+        // gaps, and the buckets around them average their Good time only.
+        WideHistoryQuery.Dataset ds = WideHistoryQuery.wide(engine(), T0, T0 + 72_000, 6, AggregationMode.Average,
+                FillMode.DERIVED, "out");
+        assertNull(ds.error, ds::toString);
+        List<Object> out = new ArrayList<>();
+        for (int r = 0; r < ds.rows.size(); r++) {
+            out.add(ds.qualities.get(r)[1].isGood() ? ((Number) ds.rows.get(r)[1]).doubleValue() : "Bad");
+        }
+        assertEquals(Arrays.asList(0.0, 0.0, 0.0, "Bad", "Bad", 66.0), out);
     }
 
     private static void assertClose(List<Double> expected, List<Object> actual) {
