@@ -36,6 +36,8 @@ import java.util.regex.Pattern;
  * the query end, leaves out buckets before the first sample, refuses group by and booleans, and
  * applies a {@code status} tag filter by exact match), and {@code last}/{@code count}/{@code mean}/
  * {@code min}/{@code max}/{@code sum}/{@code spread}/{@code stddev} per status with fill "none".
+ * An array measurement ({@code []number}, ...) holds one list per row and takes only {@code first},
+ * {@code last} and {@code count}.
  * Buckets start at the query start. The gRPC channel is never used.
  */
 class FakeFactryClient extends FactryGrpcClient {
@@ -53,6 +55,8 @@ class FakeFactryClient extends FactryGrpcClient {
     /** Requests that match {@link #failWhen} fail with this status, when set. */
     Status failWith = null;
     java.util.function.Predicate<QueryTimeseriesRequest> failWhen = q -> true;
+    /** When set, listing measurements fails with this status. */
+    Status listFailure = null;
 
     FakeFactryClient() {
         super("localhost", 1, "collector", "token", false, false, null);
@@ -105,15 +109,41 @@ class FakeFactryClient extends FactryGrpcClient {
         points.get(uuid).add(new Pt(ts, Value.newBuilder().setBoolValue(value).build(), status));
     }
 
+    /** An array value, stored the way PointWriter stores an array tag: one list per row. */
+    void add(String uuid, long ts, List<?> values, String status) {
+        com.google.protobuf.ListValue.Builder list = com.google.protobuf.ListValue.newBuilder();
+        for (Object v : values) {
+            list.addValues(v instanceof String str ? Value.newBuilder().setStringValue(str).build()
+                    : v instanceof Boolean b ? Value.newBuilder().setBoolValue(b).build()
+                    : Value.newBuilder().setNumberValue(((Number) v).doubleValue()).build());
+        }
+        points.get(uuid).add(new Pt(ts, Value.newBuilder().setListValue(list).build(), status));
+    }
+
     /** The raw (not aggregated) requests the module made. */
     List<QueryTimeseriesRequest> rawQueries() {
         return queries.stream().filter(q -> !q.hasAggregation() && !q.hasLimit()).toList();
     }
 
+    /** One time-series database, which every measurement is in. */
+    @Override
+    public io.factry.historian.proto.TimeseriesDatabases getTimeseriesDatabases() {
+        return io.factry.historian.proto.TimeseriesDatabases.newBuilder().addTimeseriesDatabases(
+                io.factry.historian.proto.TimeseriesDatabase.newBuilder().setUuid("db").setName("db")).build();
+    }
+
     @Override
     public Measurements getMeasurementsByFilter(GetMeasurementsByFilterRequest request) {
+        if (listFailure != null) {
+            throw listFailure.asRuntimeException();
+        }
         return Measurements.newBuilder().addAllMeasurements(measurements.values())
                 .setTotal(measurements.size()).build();
+    }
+
+    @Override
+    public Measurements getMeasurementsByFilterWithDeadline(GetMeasurementsByFilterRequest request) {
+        return getMeasurementsByFilter(request);
     }
 
     /** Every CreateMeasurements request, in order. */
@@ -162,6 +192,16 @@ class FakeFactryClient extends FactryGrpcClient {
             List<Pt> all = new ArrayList<>(points.get(uuid));
             all.removeIf(p -> statusFilter != null && !p.status().equals(statusFilter));
             all.sort(Comparator.comparingLong(Pt::ts));
+
+            String datatype = measurements.get(uuid).getDatatype();
+            if (request.hasAggregation() && datatype.startsWith("[]")
+                    && !List.of("first", "last", "count").contains(request.getAggregation().getName())) {
+                // Factry 8.2.3 aggregates an array measurement only with first, last and count
+                // (checked live).
+                throw Status.UNKNOWN.withDescription("error building query: aggregation "
+                        + request.getAggregation().getName() + " not supported for datatype " + datatype)
+                        .asRuntimeException();
+            }
 
             if (request.hasAggregation() && request.getAggregation().getName().equals("twa")) {
                 if (byStatus) {

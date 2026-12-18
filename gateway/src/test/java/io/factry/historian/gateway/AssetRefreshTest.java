@@ -8,6 +8,7 @@ import io.factry.historian.proto.Collectors;
 import io.factry.historian.proto.GetAssetPropertiesRequest;
 import io.factry.historian.proto.GetMeasurementsByFilterRequest;
 import io.factry.historian.proto.Measurements;
+import io.factry.historian.proto.TimeseriesDatabases;
 import io.grpc.Status;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -35,6 +36,11 @@ class AssetRefreshTest {
         @Override
         public Collectors getCollectors() {
             return Collectors.getDefaultInstance();
+        }
+
+        @Override
+        public TimeseriesDatabases getTimeseriesDatabases() {
+            return TimeseriesDatabases.getDefaultInstance();
         }
 
         @Override
