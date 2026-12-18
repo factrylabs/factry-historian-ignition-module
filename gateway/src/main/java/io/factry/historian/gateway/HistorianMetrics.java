@@ -13,6 +13,12 @@ public class HistorianMetrics {
     private final AtomicLong storePointCount = new AtomicLong();
     private final AtomicLong storeTotalMs = new AtomicLong();
     private final AtomicLong storeErrorCount = new AtomicLong();
+    /**
+     * Points in the CreatePoints calls Factry answered OK, by the status they were sent with: Good,
+     * or another one. A flush that store and forward sends again counts again.
+     */
+    private final AtomicLong sentGoodPointCount = new AtomicLong();
+    private final AtomicLong sentNotGoodPointCount = new AtomicLong();
 
     // Raw query metrics
     private final AtomicLong rawQueryCount = new AtomicLong();
@@ -28,6 +34,11 @@ public class HistorianMetrics {
         storeCount.incrementAndGet();
         storePointCount.addAndGet(points);
         storeTotalMs.addAndGet(elapsedMs);
+    }
+
+    public void recordSent(int good, int notGood) {
+        sentGoodPointCount.addAndGet(good);
+        sentNotGoodPointCount.addAndGet(notGood);
     }
 
     public void recordStoreError() {
@@ -51,6 +62,8 @@ public class HistorianMetrics {
         storePointCount.set(0);
         storeTotalMs.set(0);
         storeErrorCount.set(0);
+        sentGoodPointCount.set(0);
+        sentNotGoodPointCount.set(0);
         rawQueryCount.set(0);
         rawQueryRowCount.set(0);
         rawQueryTotalMs.set(0);
@@ -63,6 +76,8 @@ public class HistorianMetrics {
     public long getStorePointCount() { return storePointCount.get(); }
     public long getStoreTotalMs() { return storeTotalMs.get(); }
     public long getStoreErrorCount() { return storeErrorCount.get(); }
+    public long getSentGoodPointCount() { return sentGoodPointCount.get(); }
+    public long getSentNotGoodPointCount() { return sentNotGoodPointCount.get(); }
     public long getRawQueryCount() { return rawQueryCount.get(); }
     public long getRawQueryRowCount() { return rawQueryRowCount.get(); }
     public long getRawQueryTotalMs() { return rawQueryTotalMs.get(); }

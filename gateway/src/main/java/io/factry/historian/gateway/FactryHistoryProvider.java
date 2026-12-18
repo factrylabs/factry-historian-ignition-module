@@ -48,6 +48,14 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     /** Last connection check result; refreshed on the scheduler, not by status polls. */
     private volatile ProfileStatus cachedStatus = ProfileStatus.UNKNOWN;
     private static final long STATUS_CHECK_MS = ModuleProperties.getStatusCacheMs();
+    private final CollectorStatistics statistics;
+    /**
+     * Statistics go out on a thread of their own: catching up after an outage, or a Factry that is
+     * slow to take them, must not hold up the connection check and the other scheduled tasks.
+     */
+    private ScheduledExecutorService statisticsExecutor;
+    /** 0 for no reporting. Not final for tests. */
+    long statisticsIntervalMs = ModuleProperties.getStatisticsIntervalSeconds() * 1000;
 
     public FactryHistoryProvider(GatewayContext context, String historianName, FactryHistorianSettings settings) {
         super(context, historianName);
@@ -56,6 +64,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         settings.applyTokenDefaults(settings.getToken());
         settings.validate();
         this.metrics = new HistorianMetrics();
+        this.statistics = new CollectorStatistics(historianName, metrics);
 
         this.grpcClient = new FactryGrpcClient(
                 settings.getGrpcHost(),
@@ -181,6 +190,17 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         scheduledExecutor.scheduleWithFixedDelay(
                 this::sendHealthUpdate, 0, 30, TimeUnit.SECONDS);
 
+        // What Factry's own collectors report too: points sent, the backlog, uptime
+        if (statisticsIntervalMs > 0) {
+            statisticsExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "factry-historian-statistics");
+                t.setDaemon(true);
+                return t;
+            });
+            statisticsExecutor.scheduleWithFixedDelay(
+                    this::reportStatistics, statisticsIntervalMs, statisticsIntervalMs, TimeUnit.MILLISECONDS);
+        }
+
         scheduleConnectionCheck(scheduledExecutor, STATUS_CHECK_MS);
 
         // Prime the status cache now that the connection has just been exercised
@@ -196,6 +216,12 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         logger.info("Factry Historian - Shutting Down");
         logger.debug("Name: {}", historianName);
 
+        // First, so the call that shutdownNow() cuts off is not logged as a refusal by Factry.
+        statistics.shutdown();
+        if (statisticsExecutor != null) {
+            statisticsExecutor.shutdownNow();
+            statisticsExecutor = null;
+        }
         if (scheduledExecutor != null) {
             scheduledExecutor.shutdownNow();
             scheduledExecutor = null;
@@ -231,6 +257,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     @Override
     public boolean handleNameChange(String newName) {
         logger.info("Historian name changed: {} -> {}", historianName, newName);
+        statistics.rename(newName);
         // Measurement names in Factry don't contain the historian profile name,
         // so no data migration is needed.
         // The framework updates the historianName field in AbstractHistorian.
@@ -417,6 +444,17 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
             grpcClient.updateHealth(updates);
         } catch (Exception e) {
             logger.warn("Failed to send health update: " + e.getMessage());
+        }
+    }
+
+    private void reportStatistics() {
+        try {
+            statistics.report(grpcClient,
+                    context.getStoreAndForwardManager().getEngineInformation(sfEngineName, false),
+                    context.getSystemManager().getDataDir());
+        } catch (Exception e) {
+            // An exception would cancel the scheduled task. No row this time; its counts go in the next one.
+            logger.debug("Could not report the collector statistics", e);
         }
     }
 

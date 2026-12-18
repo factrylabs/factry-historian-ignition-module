@@ -79,6 +79,13 @@ public class FactryGrpcClient {
 
     private volatile ManagedChannel channel;
     private volatile HistorianGrpc.HistorianBlockingStub blockingStub;
+    /** The collector the client writes as. Set with the channel, under the write lock. */
+    private volatile String collectorUUID;
+    /**
+     * Goes up each time the client writes as another collector, set with {@link #collectorUUID}.
+     * A save to another collector and one back leave the UUID as it was, but not this.
+     */
+    private volatile long collectorGeneration;
     private volatile boolean connected = true;
 
     public FactryGrpcClient(String host, int port, String collectorUUID, String token,
@@ -221,6 +228,31 @@ public class FactryGrpcClient {
         }
     }
 
+    /**
+     * Sends a statistics row made for the collector of {@code generation}, if the client has not
+     * changed collector since. A settings save can point the client at another one at any
+     * moment; the check holds the lock a reconfigure takes, so a row never goes out under another
+     * collector's name.
+     *
+     * @param generation {@link #getCollectorGeneration()} when the row was made
+     * @return false, and nothing sent, when the client changed collector since
+     */
+    public boolean createStatistics(long generation, io.factry.historian.proto.Statistics statistics) {
+        logger.debug("Sending CreateStatistics");
+        channelLock.readLock().lock();
+        try {
+            if (generation != collectorGeneration) {
+                return false;
+            }
+            blockingStub
+                    .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .createStatistics(statistics);
+            return true;
+        } finally {
+            channelLock.readLock().unlock();
+        }
+    }
+
     public void updateCollectorState(Struct state) {
         logger.debug("Sending UpdateCollectorState");
         channelLock.readLock().lock();
@@ -312,6 +344,10 @@ public class FactryGrpcClient {
                     .build();
         }
 
+        if (this.collectorUUID != null && !this.collectorUUID.equals(collectorUUID)) {
+            collectorGeneration++;
+        }
+        this.collectorUUID = collectorUUID;
         Metadata headers = new Metadata();
         headers.put(COLLECTOR_UUID_KEY, collectorUUID);
         headers.put(AUTHORIZATION_KEY, "Bearer " + token);
@@ -466,6 +502,11 @@ public class FactryGrpcClient {
             channel.shutdownNow();
             Thread.currentThread().interrupt();
         }
+    }
+
+    /** Goes up each time the client writes as another collector; 0 for the one it was made with. */
+    public long getCollectorGeneration() {
+        return collectorGeneration;
     }
 
     public boolean isShutdown() {

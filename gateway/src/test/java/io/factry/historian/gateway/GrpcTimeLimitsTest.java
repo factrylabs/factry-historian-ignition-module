@@ -139,6 +139,12 @@ class GrpcTimeLimitsTest {
         public void updateCollectorState(Struct request, StreamObserver<Empty> observer) {
             answer(observer, Empty.getDefaultInstance());
         }
+
+        @Override
+        public void createStatistics(io.factry.historian.proto.Statistics request,
+                                     StreamObserver<io.factry.historian.proto.CreateStatisticsReply> observer) {
+            answer(observer, io.factry.historian.proto.CreateStatisticsReply.getDefaultInstance());
+        }
     }
 
     @BeforeEach
@@ -236,7 +242,8 @@ class GrpcTimeLimitsTest {
                 () -> client.getMeasurements(MeasurementRequest.getDefaultInstance()),
                 () -> client.registerCollector(RegisterCollectorSchema.getDefaultInstance()),
                 () -> client.updateHealth(HealthUpdates.getDefaultInstance()),
-                () -> client.updateCollectorState(Struct.getDefaultInstance()));
+                () -> client.updateCollectorState(Struct.getDefaultInstance()),
+                () -> client.createStatistics(client.getCollectorGeneration(), io.factry.historian.proto.Statistics.getDefaultInstance()));
         for (Executable call : calls) {
             timed(Duration.ofSeconds(3), () -> assertDeadlineExceeded(call));
         }

@@ -125,6 +125,9 @@ public class FactryStorageEngine extends AbstractStorageEngine {
             grpcClient.createPoints(built.pointsBuilder.build());
             long elapsedMs = System.currentTimeMillis() - beforeMs;
             metrics.recordStore(built.pointsBuilder.getPointsCount(), elapsedMs);
+            int good = (int) built.pointsBuilder.getPointsList().stream()
+                    .filter(p -> "Good".equals(p.getStatus())).count();
+            metrics.recordSent(good, built.pointsBuilder.getPointsCount() - good);
             logger.debug("createPoints succeeded for " + built.pointsBuilder.getPointsCount() + " points");
 
             if (built.hasSkippedArrays) {

@@ -257,8 +257,9 @@ Loads tuning values from `factry-historian.properties` (bundled in the .modl). T
 | `status.cache.ms` | 30000 | How often the connection check runs; it pauses S&F while Factry is unreachable and resumes it when it is back |
 | `measurement.cache.refresh.seconds` | 30 | How often to reload measurements from Factry |
 | `grpc.read.deadline.seconds` | 120 | Timeout on history queries, on each page of the measurement cache refresh, and on the asset and asset property fetches |
-| `grpc.call.deadline.seconds` | 10 | Timeout on the other calls: GetMeasurements, collectors, collector registration, health, collector state |
+| `grpc.call.deadline.seconds` | 10 | Timeout on the other calls: GetMeasurements, collectors, collector registration, health, collector state, statistics |
 | `grpc.shutdown.grace.seconds` | 3 | How long a settings save or shutdown waits for running calls before it cancels them |
+| `statistics.interval.seconds` | 60 | How often the module reports its collector statistics to Factry; Factry's own collectors report once a minute. 0 switches reporting off; 1 to 9 are taken as 10 |
 
 ---
 
@@ -394,6 +395,7 @@ Extends `AbstractHistorian<FactryHistorianSettings>`. The orchestrator that ties
    - Measurement cache refresh (every `measurement.cache.refresh.seconds`, 30 s by default)
    - Quarantine retry (every 30s, S&F only)
    - Connection check (every 30s): pauses the S&F sink while Factry is unreachable, resumes it when it is back
+4. Start a second executor, with one thread, for the collector statistics to Factry (every 60s, `CreateStatistics`), see section 7. Not started when `statistics.interval.seconds` is 0
 
 **`getStorageEngine()`** — returns the S&F bridge; the direct storage engine only if startup failed before the bridge was created
 
@@ -418,10 +420,40 @@ Thread-safe counters using `AtomicLong`. Tracks:
 | Metric | Description |
 |--------|-------------|
 | Store ops / points / errors / elapsed ms | Write performance |
+| Sent points, Good / not Good | Points in the `CreatePoints` calls Factry answered OK, by the status they were sent with |
 | Raw query ops / rows / elapsed ms | Raw read performance |
 | Agg query ops / rows / elapsed ms | Aggregated read performance |
 
-`recordStore()`, `recordRawQuery()` and `recordAggregatedQuery()` are called by the engines after each operation. Nothing reads the counters outside the tests: no code logs them and they are not in the gateway's metric registry. The Historians and Store and Forward pages already show most of what they count.
+`recordStore()`, `recordRawQuery()` and `recordAggregatedQuery()` are called by the engines after each operation. Only the sent-point counters are read, by `CollectorStatistics`; no code logs the others and they are not in the gateway's metric registry. The Historians and Store and Forward pages already show most of what they count.
+
+### `CollectorStatistics.java`
+
+Reports the collector's statistics to Factry with `CreateStatistics`, the call Factry's own collectors use. Factry stores them in its internal database (`_internal_factry`, measurement `statistics`, tagged with the collector's UUID, name, type `ignition` and module version), next to those of its own collectors. One row a minute, like Factry's OPC UA collector (checked against 2.6.0 on Factry v8.2.3), with that minute's counts, not running totals:
+
+| Factry field | What the module sends |
+|--------------|-----------------------|
+| `points_sent` | Points in the `CreatePoints` calls Factry answered OK. A write that fails is not counted: when store and forward keeps it, it counts when Factry takes the retry |
+| `good_points`, `bad_points` | The same points by the status they were sent with: Good, or any other (Bad, Uncertain). Together they are `points_sent` |
+| `buffer_current_size` | Records the profile's store and forward engine holds for Factry: pending plus quarantined (the module moves quarantined records back to pending every 30 s) |
+| `collector_uptime` | Seconds since the profile started |
+| `free_disk_space` | Free bytes on the drive of the gateway's data directory, where store and forward keeps its disk cache |
+| `total_disk_space` (proto `systemTotalDiskSpace`) | Size of that drive in bytes. Factry v8.2.3 does not store it for a collector's row; it is sent so that a Factry that does never shows 0 next to the free space |
+| `cpu_usage` | Recent CPU usage in percent, as the JDK reads it (`OperatingSystemMXBean.getCpuLoad()`): the host's, or under a container CPU limit the container's share of that limit. The JDK measures since the previous call by anyone in the JVM, so the profiles of the gateway share one reading, kept for half an interval. Another reader in the gateway resets the JDK's baseline, so a reading can cover less than an interval. 0 when the JVM has no reading |
+| `memory_usage`, `memory_free`, `memory_total`, `system_uptime`, `buffer_disk_flushes`, `buffer_error_files` | Not sent. Java's free memory on Linux leaves out the page cache, so it would read far too high, and total memory alone next to a free memory of 0 would read as full. Factry v8.2.3 stores `memory_usage`, `system_uptime` and the two buffer fields as 0 for an unset field, and does not store `memory_free` and `memory_total` for a collector's row |
+
+`points_sent` is traffic, not the number of points Factry holds. A point that is sent again counts again. That happens when a flush has an array whose measurement is not ready yet: its other points are sent, and store and forward retries the whole flush until the array is ready (see `FactryStorageEngine`). The sum of `points_sent` equals the points Factry stored only over a time without such retries.
+
+Points the storage engine leaves out before sending (no value, an unsupported type, a measurement that could not be created) are in none of these.
+
+Reporting stays out of the way of collecting. It runs on a thread of its own, `factry-historian-statistics`, not on the profile's scheduler, so a Factry that is slow to take statistics does not hold up the connection check or the quarantine retry. It shares one thing with the writes: like every call, a statistics call holds the client's channel read lock until Factry answers, up to its deadline (`grpc.call.deadline.seconds`, 10 s). A settings save that comes meanwhile waits for that call, up to `grpc.shutdown.grace.seconds` (3 s), then cancels it, and writes that start while the save waits queue behind it. The health update works the same way. It reads counters and does not change the profile status, store and forward or the client's connected flag. When Factry does not take a row (unreachable, no internal database set up, a Factry without the call), the log says so once at WARN, then at debug level, and once at INFO when Factry takes them again. On a Factry that will never have an internal database, `statistics.interval.seconds=0` switches the reporting off.
+
+Rows Factry did not take wait in memory, the last 1440 of them (a day at the default interval; the oldest go first), and are sent later with their own time, oldest first. A run starts no new call once a row failed or 5 s have passed, so it sends for at most 5 s plus one call's deadline, and the next run goes on. A call can also wait for the channel lock while a settings save holds it: up to the 3 s grace plus the 5 s the old channel gets to close. So an outage shows afterwards with its backlog and its counts.
+
+What is lost:
+
+- When the profile stops, the rows that wait and the counts since the last row (up to an interval). A profile stops on a gateway restart, a module update, and disable and enable.
+- When a save gives the profile another collector's token, the rows that wait and the counts of the interval the save falls in. They were the old collector's. This holds too when another save gives the old token back before the next row: the client counts its changes of collector, and the next run sees them. A row is only sent while the client still writes as the collector the row was made for; the client checks that under the lock a reconfigure takes.
+- When the gateway cannot say what store and forward holds, that run makes no row. Its counts are in the next row.
 
 ---
 
