@@ -242,6 +242,8 @@ Implements `HistoricalNode` — the Ignition SDK's representation of a browsable
 - `"boolean"` → `DataType.Boolean`
 - `"number"` → `DataType.Float8`
 - `"string"` → `DataType.String`
+- a `number` measurement whose `ignitionDataType` is `DateTime` (from the tag's metadata, else the measurement setting) → `DataType.DateTime`. Factry keeps the dates as epoch milliseconds; Ignition turns them into `java.util.Date` by the column type, raw and aggregated. LastValue, Minimum, Maximum, MinMax, Average and SimpleAverage of such a tag are Dates and Count is a number; Sum, Range, Variance and StdDev read null with `Bad_Unsupported` on every row. Measurements created before the setting existed read back as numbers until it is added in Factry (`PUT /api/measurements/{uuid}` with the measurement's other fields unchanged; the bulk `PATCH` refuses it).
+- A Count of a tag that is not a number (String, DateTime) gets a number column (`CountAsNumber`): Ignition types a Count column after the tag, so it would otherwise return the text `"600"` or a Date in 1970.
 
 It also carries the tag's Ignition data type and Deadband Style, when known, to pick how empty buckets are filled (`derivedFill`, see **Fill per Deadband Style** under `FactryQueryEngine.java`).
 
@@ -259,6 +261,7 @@ Loads tuning values from `factry-historian.properties` (bundled in the .modl). T
 | `grpc.read.deadline.seconds` | 120 | Timeout on history queries, on each page of the measurement cache refresh, and on the asset and asset property fetches |
 | `grpc.call.deadline.seconds` | 10 | Timeout on the other calls: GetMeasurements, collectors, collector registration, health, collector state |
 | `grpc.shutdown.grace.seconds` | 3 | How long a settings save or shutdown waits for running calls before it cancels them |
+| `query.raw.max.points` | 500000 | Most raw points one query reads over all its pens; a range that holds more fails the read. About 200 bytes of heap per point while the query runs |
 
 ---
 
@@ -294,11 +297,15 @@ Extends `AbstractQueryEngine`. Handles all data retrieval from Factry.
 **`doQueryRaw(options, processor)`**:
 1. Maps each `RawQueryKey` to stored tag path → measurement UUID (via `lookupUUID`)
 2. `lookupUUID` checks cache, then refreshes from Factry on miss
-3. Builds `QueryTimeseriesRequest` with measurement UUIDs and time range
-4. Iterates response `Series` → `SeriesPoint`, converts protobuf values to Java, creates `AtomicPoint` objects, feeds them to the `RawPointProcessor`
+3. Builds `QueryTimeseriesRequest` with measurement UUIDs and time range, grouped by status, and reads it in pages of `limit`/`offset` (Factry applies both per series), halving the page when an answer is too large. With `returnSize`, pages stop at the first `returnSize` points. The read fails when the range holds more than `query.raw.max.points` points, or when a page starts before the previous one ended (a Factry that ignores `offset`): part of a range would show as a flat line, since Ignition repeats a pen's last value as Good
+4. Iterates response `Series` → `SeriesPoint`, converts protobuf values to Java, creates `AtomicPoint` objects, and feeds them to the `RawPointProcessor` in one time order across all pens. Ignition builds wide-format rows from that single stream; pen by pen gives rows out of order with values carried between pens. With `returnSize`, only the first `returnSize` points across all pens are handed over, as Ignition's own historians do
+
+5. A read that fails as a whole (Factry unreachable, a refused request, the point cap) calls `processor.onError` and then throws, in `doQueryAggregated` too. Ignition's reader ignores `onError` and would show an empty, Good result; the exception ends the dataset with an error, which the Power Chart and Vision and Designer clients show. Gateway-scope `system.tag.queryTagHistory` and Perspective bindings drop it inside Ignition 8.3.6 and still return an empty dataset
 
 **`doQueryAggregated(options, processor)`**:
 - Same pattern but adds aggregation function and interval to the request
+- A pen Factry refuses on its own reads null with `Bad_Failure` on every row, and the other pens keep their data. Ignition shows `onKeyFailure` after its processor is initialized as `Bad_NotFound`, so `HeldInit` initializes it only after every pen is read, with each failed pen's quality in the context, as `mapKeysToNodes` does for an unknown tag. It holds the points until then. A String tag has only LastValue and Count (Factry 8.2.3 refuses the others); the rest read `Bad_Unsupported` the same way
+- When Factry itself cannot be read (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `UNAUTHENTICATED`, `CANCELLED`), the read fails as a whole at the first pen, instead of waiting for the same timeout on every pen. Other errors, such as `UNKNOWN` while Factry's database is down, still mark each pen `Bad_Failure`: with `FillMode.DERIVED` each pen is its own query, in one loop that the first error ends
 - Supports 11 aggregation types mapped to Factry function names:
 
 | Ignition | Factry |
@@ -493,7 +500,7 @@ FactryStorageEngine.doStoreAtomic(points)
 
 **Metadata only seeds new measurements:** `FactryStorageEngine.doStoreMetadata()` caches the tag metadata, and it is applied when the module creates a measurement (description, engineering units and limits, `ignitionDataType` and `ignitionDeadbandStyle` settings). Later changes to a tag's metadata in Ignition are not pushed to an existing measurement; edit those on the Factry platform.
 
-**Pagination:** The design document lists pagination as a provider requirement. In practice, there is no paginated use case — charts receive the full dataset and Jython scripts get a complete `DataSet` object. The gRPC proto does define `limit`/`offset` fields on `QueryTimeseriesRequest`, so pagination can be added if Factry ever imposes response size limits.
+**Pagination:** Raw reads page through `QueryTimeseries` with `limit`/`offset`. The client accepts answers up to 64 MiB, Factry's own send limit (`GRPC_MAX_MESSAGE_SIZE`); grpc-java's default of 4 MiB is less than a day of 1-second data on a few pens.
 
 **Browse filters and optional query parameters:** The design document's appendix lists optional parameters for `browse`, `queryRawPoints`, and `queryAggregatedPoints` (e.g. `returnSize`, `includeBounds`, `fillModes`, `nameFilters`). These are part of the Ignition scripting API — the framework parses them and passes relevant options to the query engine. Our implementation handles the core parameters (time range, aggregation type, time window). The optional parameters are either handled by the Ignition framework itself or are not relevant for the Factry backend.
 
