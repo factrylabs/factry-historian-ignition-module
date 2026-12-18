@@ -140,7 +140,7 @@ The single point of contact with Factry. Wraps a gRPC `ManagedChannel` and expos
 - **Token stays out of the log**: Netty's frame logger `io.grpc.netty.shaded.io.grpc.netty.NettyClientHandler` writes every header at DEBUG, the token included. The client gives it its own INFO level before every call, so DEBUG on `io.grpc`, root or any level between does not reach it, also after a logback reload. That is why the Logs page shows INFO on this logger. Never set that exact logger to DEBUG on a production gateway.
 - **Frame logger side effects**: the logger is shared, so every module that bundles grpc-netty-shaded loses its frame DEBUG too, and the INFO level stays after this module is uninstalled, until logback reloads its configuration or the gateway restarts.
 - **Connection tracking**: `connected` flag set to `false` on `createPoints()` failure, checked by `StorageEngine.isEngineUnavailable()` so S&F can buffer without hitting the network
-- **Deadlines**: every call has one, so a Factry that never answers cannot hang the module: 3 s for writes, 120 s for history queries, each cache refresh page and the asset fetches, 10 s for the other calls (configurable via `ModuleProperties`). The connection test has a fixed 5 s
+- **Deadlines**: every call has one, so a Factry that never answers cannot hang the module: 3 s plus 1 ms per point or measurement (at most 30 s) for writes and measurement creation, 120 s for history queries, each cache refresh page and the asset fetches, 10 s for the other calls (configurable via `ModuleProperties`). The connection test has a fixed 5 s
 - **Auth headers**: every call includes `collectoruuid` + `authorization: Bearer <token>` metadata
 - **Read/write lock**: prevents race conditions during `reconfigure()` — old channel is shut down and replaced atomically. `reconfigure()` and `shutdown()` wait at most 3 s for running calls, then cancel them
 - **Reconfiguration**: `handleSettingsChange()` calls `reconfigure()` to swap the channel without restarting the module
@@ -259,6 +259,8 @@ Loads tuning values from `factry-historian.properties` (bundled in the .modl). T
 | `grpc.read.deadline.seconds` | 120 | Timeout on history queries, on each page of the measurement cache refresh, and on the asset and asset property fetches |
 | `grpc.call.deadline.seconds` | 10 | Timeout on the other calls: GetMeasurements, collectors, collector registration, health, collector state |
 | `grpc.shutdown.grace.seconds` | 3 | How long a settings save or shutdown waits for running calls before it cancels them |
+| `grpc.write.deadline.ms.per.point` | 1 | Added to `grpc.write.deadline.seconds` per point on `createPoints()`, and to the `createMeasurements()` timeout per measurement |
+| `grpc.write.deadline.max.seconds` | 30 | Ceiling on the `createPoints()` and `createMeasurements()` timeouts |
 
 ---
 
